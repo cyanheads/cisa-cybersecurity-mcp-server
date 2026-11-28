@@ -35,8 +35,11 @@ import type { SeverityBand } from '@/reference/cvss.js';
 import type { SectorName } from '@/reference/sectors.js';
 import { assertSearchTextLength } from '@/services/search-text.js';
 import {
+  completeArchive,
   createCsafIngester,
   INGEST_CONTENT_VERSION,
+  preserveSuccessfulCheckpoint,
+  readFailedDocumentCount,
   readIngestCompletion,
   readIngestContentVersion,
 } from './ingest.js';
@@ -50,6 +53,7 @@ import {
   advisoryStoreSpec,
 } from './schema.js';
 import {
+  assertSyncLeaseOwner,
   claimSyncLease,
   releaseSyncLease,
   renewSyncLease,
@@ -349,9 +353,12 @@ export class CsafMirrorService {
     return this.shutdown.signal;
   }
 
-  /** `true` once a full sync has ever completed; stays true during and after a refresh. */
-  ready(): Promise<boolean> {
-    return this.mirror.ready();
+  /** Whether an archive has completed successfully or settled with readable partial data. */
+  async ready(): Promise<boolean> {
+    return (
+      (await this.mirror.ready()) ||
+      readIngestCompletion(await this.store.raw()).partialArchiveReadable
+    );
   }
 
   /**
@@ -374,7 +381,7 @@ export class CsafMirrorService {
 
   private async checkAvailability(): Promise<IndexAvailability> {
     try {
-      return (await this.mirror.ready()) ? { status: 'ready' } : { status: 'not_ready' };
+      return (await this.ready()) ? { status: 'ready' } : { status: 'not_ready' };
     } catch (error) {
       const reason = classifyStoreOpenFailure(error);
       if (!reason) throw error;
@@ -395,9 +402,10 @@ export class CsafMirrorService {
       const status = await this.mirror.status();
       const handle = await this.store.raw();
       const completion = readIngestCompletion(handle);
+      const ready = status.ready || completion.partialArchiveReadable;
       return {
-        ready: status.ready,
-        documentCount: status.ready ? await this.store.count() : null,
+        ready,
+        documentCount: ready ? await this.store.count() : null,
         checkpoint: status.checkpoint ?? null,
         syncStatus:
           status.status === 'error' && completion.failedDocumentCount > 0
@@ -438,7 +446,7 @@ export class CsafMirrorService {
 
   /**
    * One maintenance pass — what boot and the scheduled job both run. An index
-   * that has never completed a sync, or whose content an older ingest built,
+   * that needs a full archive or whose content an older ingest built,
    * gets an `init` when `autoInit` allows it and nothing otherwise, so a refresh
    * never runs against a never-synced store (on an empty store the manifest diff
    * marks every document changed and fetches each one individually). A synced,
@@ -447,8 +455,8 @@ export class CsafMirrorService {
    * The re-ingest is a full `init` over the populated index: it upserts in
    * place, so `ready()` stays true and every existing row keeps serving until
    * its replacement lands, and the new content version is recorded only once the
-   * whole archive has been applied. An interrupted re-ingest leaves the version
-   * stale, so the next pass runs it again. A store that cannot be opened is
+   * whole archive has been applied. An incomplete archive requires a full
+   * retry, including when the stored version is already current. A store that cannot be opened is
    * logged — with its path, which never reaches a caller — and skipped.
    */
   maintain(options: { autoInit: boolean; refresh: boolean }): Promise<SyncOutcome | undefined> {
@@ -475,7 +483,11 @@ export class CsafMirrorService {
       return;
     }
     if (availability.status === 'busy') return;
-    if (availability.status === 'not_ready' || (await this.contentState()).stale) {
+    const needsArchive =
+      availability.status === 'not_ready' ||
+      readIngestCompletion(await this.store.raw()).archiveRetryRequired ||
+      (await this.contentState()).stale;
+    if (needsArchive) {
       if (this.shutdown.signal.aborted) return;
       return options.autoInit ? this.sync('init', AbortSignal.timeout(3_600_000), true) : undefined;
     }
@@ -483,7 +495,7 @@ export class CsafMirrorService {
     return options.refresh ? this.sync('refresh', AbortSignal.timeout(1_800_000)) : undefined;
   }
 
-  /** Seed a never-synced index or re-ingest a content-stale one; no refresh. */
+  /** Seed or retry the archive, or re-ingest a content-stale index. */
   autoInit(): Promise<SyncOutcome | undefined> {
     return this.maintain({ autoInit: true, refresh: false });
   }
@@ -575,21 +587,36 @@ export class CsafMirrorService {
 
     try {
       signal.throwIfAborted();
-      if (mode === 'refresh' && !(await this.mirror.ready())) {
-        throw new Error(
-          'ICS advisory mirror refresh requires a completed seed. Run mirror:init first.',
-        );
-      }
-      if (
-        mode === 'init' &&
-        onlyIfNeeded &&
-        (await this.mirror.ready()) &&
-        !(await this.contentState()).stale
-      ) {
-        return { ran: false, mode, reason: 'already_ready' };
+      const status = await this.mirror.status();
+      const completion = readIngestCompletion(handle);
+      if (mode === 'refresh') {
+        if (!status.ready || completion.archiveRetryRequired) {
+          throw new Error(
+            'ICS advisory mirror refresh requires a completed seed. Run mirror:init first.',
+          );
+        }
+      } else {
+        if (
+          onlyIfNeeded &&
+          status.ready &&
+          !completion.archiveRetryRequired &&
+          !(await this.contentState()).stale
+        ) {
+          return { ran: false, mode, reason: 'already_ready' };
+        }
+        if (status.status === 'complete' && status.completedAt && status.checkpoint) {
+          preserveSuccessfulCheckpoint(handle, status.checkpoint);
+        }
       }
       signal.throwIfAborted();
       const result = await this.mirror.runSync({ mode, signal });
+      if (mode === 'init') {
+        const { checkpoint } = await this.store.readState();
+        handle.transaction(() => {
+          assertSyncLeaseOwner(handle, this.owner);
+          completeArchive(handle, checkpoint);
+        }, 'immediate');
+      }
       return { ran: true, mode, result };
     } finally {
       clearInterval(renewal);
@@ -717,27 +744,35 @@ export class CsafMirrorService {
       offset: filters.offset,
     });
 
-    const totalRow = handle
-      .prepare<{ n: number }>(`SELECT COUNT(*) AS n FROM ${ADVISORIES_TABLE} a ${join} ${clause}`)
-      .get(...params);
+    // Count, rows, CVE membership and partial coverage must describe the same indexed data.
+    return handle.transaction(() => {
+      const totalRow = handle
+        .prepare<{ n: number }>(`SELECT COUNT(*) AS n FROM ${ADVISORIES_TABLE} a ${join} ${clause}`)
+        .get(...params);
 
-    const rows = handle
-      .prepare<SearchRow>(
-        `SELECT ${SEARCH_COLUMNS} FROM ${ADVISORIES_TABLE} a ${join} ${clause}
-         ORDER BY ${orderBy}, a.advisoryId ASC
-         LIMIT ? OFFSET ?`,
-      )
-      .all(...params, filters.limit, filters.offset);
+      const rows = handle
+        .prepare<SearchRow>(
+          `SELECT ${SEARCH_COLUMNS} FROM ${ADVISORIES_TABLE} a ${join} ${clause}
+           ORDER BY ${orderBy}, a.advisoryId ASC
+           LIMIT ? OFFSET ?`,
+        )
+        .all(...params, filters.limit, filters.offset);
 
-    const cveMap = this.readCves(
-      handle,
-      rows.map((row) => row.advisoryId),
-    );
+      const cveMap = this.readCves(
+        handle,
+        rows.map((row) => row.advisoryId),
+      );
 
-    return {
-      total: totalRow?.n ?? 0,
-      items: rows.map((row) => this.toSearchResult(row, cveMap.get(row.advisoryId) ?? [], kevCves)),
-    };
+      const total = totalRow?.n ?? 0;
+      const failedDocumentCount = total === 0 ? readFailedDocumentCount(handle) : 0;
+      return {
+        total,
+        ...(failedDocumentCount > 0 ? { failedDocumentCount } : {}),
+        items: rows.map((row) =>
+          this.toSearchResult(row, cveMap.get(row.advisoryId) ?? [], kevCves),
+        ),
+      };
+    });
   }
 
   /** Read one normalized advisory by ID, or `undefined` when the index has no such row. */

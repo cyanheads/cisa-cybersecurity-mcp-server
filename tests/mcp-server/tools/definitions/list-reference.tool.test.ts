@@ -194,10 +194,7 @@ describe('cisa_list_reference', () => {
     ]);
     httpMirror.install();
     try {
-      await getCsafMirror().mirrorInstance.runSync({
-        mode: 'init',
-        signal: AbortSignal.timeout(30_000),
-      });
+      await getCsafMirror().sync('init', AbortSignal.timeout(30_000));
     } finally {
       httpMirror.restore();
     }
@@ -207,6 +204,11 @@ describe('cisa_list_reference', () => {
     const result = await listReferenceTool.handler(input, ctx);
     expect(result.sources?.kev.catalogVersion).toBe('2026.09.18');
     expect(result.sources?.kev.count).toBe(5);
+    expect(result.sources?.kev.kevFreshness).toEqual({
+      lastAttemptedAt: expect.any(String),
+      lastVerifiedAt: expect.any(String),
+      stale: false,
+    });
     expect(result.sources?.csafMirror.ready).toBe(true);
     expect(result.sources?.csafMirror.documentCount).toBe(1);
 
@@ -234,6 +236,8 @@ describe('cisa_list_reference', () => {
       `- **ICS advisory index** — ready: yes, 1 documents, sync status complete, checkpoint ${mirror?.checkpoint}, last completed ${mirror?.lastCompletedAt}.`,
     );
     expect(text).toContain('refresh cron `*/30 * * * *`.');
+    expect(text).toContain('**KEV freshness:** last attempted');
+    expect(text).toContain(result.sources?.kev.kevFreshness.lastVerifiedAt as string);
     expect(text).toContain(
       `Last successful checkpoint: ${mirror?.lastSuccessfulCheckpoint}; failed documents: 0.`,
     );

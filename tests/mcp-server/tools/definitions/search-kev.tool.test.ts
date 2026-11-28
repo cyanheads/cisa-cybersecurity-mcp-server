@@ -246,14 +246,49 @@ describe('cisa_search_kev', () => {
       resetServerConfig();
     }
   });
-  it('accepts padded legacy cursors with fractional numeric offsets', async () => {
+  it('accepts generated and padded integer cursors for the same page', async () => {
     await loadCatalog();
-    const cursor = Buffer.from(JSON.stringify({ offset: 1.5, limit: 1 })).toString('base64');
-    const result = await searchKevTool.handler(
-      searchKevTool.input.parse({ cursor, limit: 1 }),
-      createMockContext({ errors: searchKevTool.errors }),
+    const first = await runToolContract(searchKevTool, { limit: 1 });
+    const { cursor } = z.object({ cursor: z.string() }).parse(first.structuredContent);
+    const generated = await runToolContract(searchKevTool, { cursor, limit: 1 });
+    const padded = await runToolContract(searchKevTool, {
+      cursor: Buffer.from('{"offset":1,"limit":1}').toString('base64'),
+      limit: 1,
+    });
+    expect(generated.structuredContent).toMatchObject({
+      results: [{ cveId: 'CVE-2026-00001' }],
+      hasMore: true,
+    });
+    expect(contentText(generated)).toContain('CVE-2026-00001');
+    expect(padded.structuredContent).toEqual(generated.structuredContent);
+    expect(contentText(padded)).toBe(contentText(generated));
+  });
+
+  it.each([
+    { offset: 1.5, limit: 1 },
+    { offset: 1, limit: 1.5 },
+    { offset: Number.MAX_SAFE_INTEGER + 1, limit: 1 },
+    { offset: 1, limit: Number.MAX_SAFE_INTEGER + 1 },
+  ])('rejects an unsafe cursor state with offset $offset and limit $limit', async (state) => {
+    await loadCatalog();
+    const cursor = Buffer.from(JSON.stringify(state)).toString('base64');
+    const result = await runToolContract(searchKevTool, { cursor, limit: 1 });
+    const recovery =
+      'Omit cursor to start from the first page, or pass the next-page cursor from the previous response unchanged.';
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.InvalidParams,
+        data: {
+          cursor: cursor.length > 50 ? `${cursor.slice(0, 50)}...` : cursor,
+          reason: 'invalid_cursor',
+          recovery: { hint: recovery },
+        },
+      },
+    });
+    expect(contentText(result)).toContain(
+      'Recovery: Omit `cursor` to start from the first page, or pass the next-page `cursor` from the previous response unchanged.',
     );
-    expect(result.results).toHaveLength(1);
   });
 
   it('uses the current limit rather than the cursor page size', async () => {

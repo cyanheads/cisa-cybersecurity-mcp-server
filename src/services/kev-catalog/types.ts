@@ -60,11 +60,25 @@ export interface KevSnapshot {
   records: KevRecord[];
 }
 
+/** Outcome of the last completed, non-cancelled catalog check. */
+export interface KevFreshness {
+  readonly lastAttemptedAt: string | null;
+  readonly lastVerifiedAt: string | null;
+  readonly stale: boolean;
+}
+
+/** One snapshot and the freshness state associated with it when read. */
+export interface KevCatalogView {
+  kevFreshness: KevFreshness;
+  snapshot: KevSnapshot;
+}
+
 /** What `cisa_list_reference` topic `sources` reports about the KEV tier. */
 export interface KevCatalogState {
   catalogVersion: string | null;
   count: number | null;
   dateReleased: string | null;
+  kevFreshness: KevFreshness;
   lastCheckedAt: string | null;
   lastModified: string | null;
   refreshCron: string;

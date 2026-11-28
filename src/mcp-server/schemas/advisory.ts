@@ -3,7 +3,7 @@
  * markdown renderers for a single ICS advisory, shared by `cisa_get_advisory`
  * and the `cisa://advisory/{advisoryId}` resource.
  *
- * The seven section schemas mirror the seven top-level keys of the stored
+ * The section schemas mirror the top-level keys of the stored
  * normalized advisory, which is also what the section outline enumerates — so the
  * outline's section names are exactly the names a caller passes back in
  * `sections`.
@@ -31,10 +31,11 @@ export const AdvisoryIdInputSchema = z
   .overwrite(normalizeAdvisoryId)
   .regex(ADVISORY_ID_PATTERN);
 
-/** The seven addressable sections of an advisory, largest-first in the outline. */
+/** The addressable sections of an advisory, largest-first in the outline. */
 export const ADVISORY_SECTIONS = [
   'advisory',
   'summary',
+  'notes',
   'products',
   'vulnerabilities',
   'revisionHistory',
@@ -190,6 +191,14 @@ export const AdvisoryReferenceSchema = z
   })
   .describe('One CSAF reference.');
 
+const AdvisoryNoteSchema = z
+  .object({
+    category: z.string().describe('CSAF note category.'),
+    title: z.string().optional().describe('Note title, when present.'),
+    text: z.string().describe('Note text.'),
+  })
+  .describe('One CSAF note.');
+
 export const AdvisoryVulnerabilitySchema = z
   .object({
     cve: z
@@ -303,15 +312,7 @@ export const AdvisoryVulnerabilitySchema = z
       })
       .describe('Per-product status buckets, as CSAF names them.'),
     notes: z
-      .array(
-        z
-          .object({
-            category: z.string().describe('CSAF note category.'),
-            title: z.string().optional().describe('Note title, when present.'),
-            text: z.string().describe('Note text, verbatim.'),
-          })
-          .describe('One note attached to the vulnerability.'),
-      )
+      .array(AdvisoryNoteSchema)
       .describe(
         'Notes attached to the vulnerability. CVSS v4 appears here as prose — it is never parsed into a score field.',
       ),
@@ -372,6 +373,7 @@ export const AdvisoryDocumentOutputShape = {
     'Advisory identity, dates, and attribution. Always kept, including on a section selection.',
   ),
   summary: AdvisorySummarySchema.optional().describe('Narrative notes and sector classification.'),
+  notes: z.array(AdvisoryNoteSchema).optional().describe('Document-level notes, in source order.'),
   products: AdvisoryProductsSchema.optional().describe('Affected products and version ranges.'),
   vulnerabilities: z
     .array(AdvisoryVulnerabilitySchema)
@@ -469,6 +471,7 @@ export function indexFreshnessNote(
 
 type Header = z.infer<typeof AdvisoryHeaderSchema>;
 type Summary = z.infer<typeof AdvisorySummarySchema>;
+type Note = z.infer<typeof AdvisoryNoteSchema>;
 type Products = z.infer<typeof AdvisoryProductsSchema>;
 type Vulnerability = z.infer<typeof AdvisoryVulnerabilitySchema>;
 type Revision = z.infer<typeof AdvisoryRevisionSchema>;
@@ -589,6 +592,28 @@ export function renderAdvisoryProducts(products: Products): string[] {
   }
   lines.push('');
   return lines;
+}
+
+/** Render document notes as literal prose, preserving line breaks and whitespace. */
+export function renderAdvisoryNotes(notes: Note[]): string[] {
+  const lines = ['## Document notes', ''];
+  for (const { category, title, text } of notes) {
+    lines.push(`**Category:** ${escapeMarkdownInline(category)}`, '');
+    if (title !== undefined) lines.push(`**Title:** ${escapeNoteText(title)}`, '');
+    lines.push(`**Text:** ${escapeNoteText(text)}`, '');
+  }
+  return lines;
+}
+
+/** Preserve CR as literal text and LF as a hard break where the paragraph continues. */
+function escapeNoteText(text: string): string {
+  const endsWithLf = text.endsWith('\n');
+  const body = endsWithLf ? text.slice(0, -1) : text;
+  const escaped = body
+    .split('\n')
+    .map((line) => line.split('\r').map(escapeMarkdownInline).join('&#13;'))
+    .join('\\\n');
+  return endsWithLf ? `${escaped}&#10;` : escaped;
 }
 
 /** Render the vulnerabilities block. */

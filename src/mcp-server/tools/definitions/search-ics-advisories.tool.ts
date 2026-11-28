@@ -20,6 +20,7 @@ import {
   READ_INPUT_LIMITS,
 } from '@/mcp-server/read-limits.js';
 import { renderVendorAdvisories } from '@/mcp-server/schemas/advisory.js';
+import { KevFreshnessSchema, renderKevFreshness } from '@/mcp-server/schemas/kev-freshness.js';
 import {
   CalendarDateInputSchema,
   CveIdInputSchema,
@@ -236,6 +237,7 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
   }),
 
   enrichment: {
+    kevFreshness: KevFreshnessSchema.optional(),
     totalCount: z.number().int().describe('Total matches before paging.'),
     truncated: z.boolean().optional().describe('True when the page limit capped this result.'),
     shown: z.number().int().optional().describe('Advisories returned on this page.'),
@@ -262,11 +264,12 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
       .string()
       .optional()
       .describe(
-        'Guidance when nothing matched — the filter that matches no advisory on its own and what dropping it restores, or the filters whose removal restores results and how many — when a page was capped, when KEV membership was not evaluated, or when a cwe result may be incomplete.',
+        'Guidance for zero matches, partial index coverage, capped pages, unavailable KEV membership, or incomplete query or CWE coverage.',
       ),
   },
 
   enrichmentTrailer: {
+    kevFreshness: { render: renderKevFreshness },
     appliedFilters: {
       render: (filters) => {
         const entries = Object.entries(filters);
@@ -303,7 +306,7 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
     {
       reason: 'mirror_not_ready',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'The advisory index has never completed a full sync.',
+      when: 'The advisory index does not yet hold a readable baseline.',
       retryable: true,
       recovery:
         'The ICS advisory index is still building; call cisa_list_reference with topic sources to check its progress, then retry this search.',
@@ -399,12 +402,13 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
     if (availability.status === 'not_ready') {
       throw ctx.fail(
         'mirror_not_ready',
-        'The ICS advisory index has not completed its first sync.',
+        'The ICS advisory index does not yet hold a readable baseline.',
       );
     }
 
     const catalog = getKevCatalog();
-    const kev = input.inKev === undefined ? catalog.currentSnapshot() : await catalog.snapshot(ctx);
+    const kevView = input.inKev === undefined ? catalog.currentView() : await catalog.view(ctx);
+    const kev = kevView?.snapshot;
     const kevCves = kev ? new Set(kev.byId.keys()) : undefined;
 
     const offset = input.cursor ? decodeCursor(input.cursor, ctx).offset : 0;
@@ -448,6 +452,7 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
     if (input.inKev !== undefined && kev) applied.kevCatalogVersion = kev.catalogVersion;
 
     ctx.enrich({
+      ...(kevView ? { kevFreshness: kevView.kevFreshness } : {}),
       appliedFilters: applied,
       mirror: {
         documentCount: state.documentCount ?? 0,
@@ -474,9 +479,15 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
      * notice source is collected here and written once. */
     const notices: string[] = [];
     if (page.total === 0) {
-      const counts = await mirror.filterCounts(filters, kevCves);
-      const zeroHit = zeroHitNotice(filters, counts, cweMayBeIncomplete, qMayBeIncomplete);
-      if (zeroHit) notices.push(zeroHit);
+      if (page.failedDocumentCount !== undefined) {
+        notices.push(
+          `No indexed advisory matches. The advisory index has partial coverage: ${page.failedDocumentCount} ${page.failedDocumentCount === 1 ? 'document failed' : 'documents failed'} to index. A matching advisory may be missing. Check cisa_list_reference with topic sources and retry after the index recovers.`,
+        );
+      } else {
+        const counts = await mirror.filterCounts(filters, kevCves);
+        const zeroHit = zeroHitNotice(filters, counts, cweMayBeIncomplete, qMayBeIncomplete);
+        if (zeroHit) notices.push(zeroHit);
+      }
     }
     if (cweMayBeIncomplete) {
       notices.push(

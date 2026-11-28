@@ -33,7 +33,7 @@ export const icsAdvisoryResource = resource('cisa://advisory/{advisoryId}', {
   name: 'ics-advisory',
   title: TITLE,
   description:
-    'One CISA industrial control system advisory, flattened from CSAF 2.0 — affected products with version ranges, per-CVE CVSS and CWE, remediations, sectors, and revision history. Large advisories return a section outline instead of the whole document; follow up with cisa_get_advisory to request named sections. Listing returns the 30 most recently revised advisories.',
+    'One CISA industrial control system advisory, flattened from CSAF 2.0 — affected products with version ranges, per-CVE CVSS and CWE, remediations, document notes, sectors, and revision history. Large advisories return a section outline instead of the whole document; follow up with cisa_get_advisory to request named sections. Listing returns the 30 most recently revised advisories.',
   mimeType: 'application/json',
   /* Advisories revise rarely; the index itself refreshes every six hours. */
   cacheHint: { ttlMs: 21_600_000, cacheScope: 'public' },
@@ -65,7 +65,7 @@ export const icsAdvisoryResource = resource('cisa://advisory/{advisoryId}', {
     {
       reason: 'mirror_not_ready',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'The advisory index has never completed a full sync.',
+      when: 'The advisory index has neither completed a full sync nor finished a partial first sync with usable records.',
       retryable: true,
       recovery:
         'Call cisa_list_reference with topic sources to check the index progress, then read this resource again.',

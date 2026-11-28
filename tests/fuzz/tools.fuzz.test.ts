@@ -100,10 +100,7 @@ beforeAll(async () => {
    * exercise real result-building logic instead of only the not-ready paths. */
   const ctx = createMockContext();
   await getKevCatalog().snapshot(ctx);
-  await getCsafMirror().mirrorInstance.runSync({
-    mode: 'init',
-    signal: AbortSignal.timeout(30_000),
-  });
+  await getCsafMirror().sync('init', AbortSignal.timeout(30_000));
 }, 30000);
 
 afterAll(() => {

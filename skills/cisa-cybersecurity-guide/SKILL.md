@@ -4,7 +4,7 @@ description: Use cisa_* tools to triage vulnerability lists and trace ICS adviso
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
@@ -21,7 +21,7 @@ Use CISA evidence to prioritize an existing vulnerability inventory or investiga
 ## Gates
 
 1. Before reporting an absence, identify which dataset answered and whether its coverage supports the claim. Check cisa_list_reference for source state when freshness or index readiness matters. A KEV miss means absence from that snapshot, not absence of exploitation; an SSVC miss does not establish low risk. Treat an SSVC `fetch_failed` outcome as unavailable evidence, separately from confirmed absence.
-2. Before excluding a vendor or product, inspect the applied filters and coverage notices. Sector filters omit documents with no sector note; score filters omit documents with no score. Broaden restrictive discovery filters before claiming that no relevant advisory exists.
+2. Before excluding a vendor or product, inspect the applied filters and coverage notices. Sector filters omit documents with no sector note; score filters omit documents with no score. Broaden restrictive discovery filters before claiming that no relevant advisory exists. If the index reports a partial sync, a zero-hit search covers only the rows it holds.
 3. Before calling an asset affected or recommending a version-specific fix, read the selected vulnerability's product status, resolve the referenced product definitions, and compare their version expressions with the asset inventory. An advisory-level vendor match or maximum CVSS score does not establish applicability to every product or CVE in it. Read product-scoped flags and impact statements before explaining a not-affected status.
 4. Keep unresolved product and group references unresolved. A missing definition or an empty applicability list does not establish that a remediation applies to every product, or that an asset is unaffected. Follow the advisory's source references when its normalized evidence cannot settle the match.
 5. State asset exposure only from evidence about the caller's estate. When exposure is unknown and the decision points support computation, retain both BOD 26-04 timeline branches. Report the computed timeline separately from CISA's assigned KEV due date and preserve the assigned date when enrichment is missing or the timelines disagree. If the KEV entry cites no directive, treat the basis for its assignment as unknown.
@@ -37,7 +37,7 @@ For ICS applicability, discover advisory IDs with cisa_search_ics_advisories, re
 
 **Discover without narrowing away the evidence.** Use ordinary terms in ICS text search; Boolean and FTS operators are not a query language exposed by this server. Search alternate vendor spellings in separate calls and combine the findings by advisory ID. Use CVE membership to find an advisory covering a known vulnerability rather than treating a CVE string as product text. Use cisa_list_reference for sector and field vocabulary instead of guessing labels.
 
-**Read large advisories in hops.** Use the outline's section names and complete CVE list to request the evidence needed for the current question. Read selected vulnerability entries before requesting their referenced products; for relationship definitions, make the additional component lookup. Explicit selections return the selected content even when large, so request only the sections and identifiers needed for the question.
+**Read large advisories in hops.** Use the outline's section names and complete CVE list to request the evidence needed for the current question. Read selected vulnerability entries before requesting their referenced products; for relationship definitions, make the additional component lookup. Explicit selections return the selected content even when large, so request only the sections and identifiers needed for the question. Request the `notes` section for document-wide vendor guidance, then read the relevant CVE's remediations for product-specific actions.
 
 **Find the originating vendor bulletin.** Search ICS advisories with the bulletin identifier in `q`, then use the returned vendor advisory link to trace the source. Check the index coverage notice before drawing conclusions from a miss.
 

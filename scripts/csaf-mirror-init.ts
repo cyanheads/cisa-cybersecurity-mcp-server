@@ -11,18 +11,24 @@
  */
 
 import { logger } from '@cyanheads/mcp-ts-core/utils';
-import { exitIfSkipped, getMirror } from './_mirror-context.js';
+import { closeMirror, exitIfSkipped, getMirror } from './_mirror-context.js';
 
 const mirror = await getMirror();
 logger.info('Starting ICS advisory mirror init (full build).');
 
-const { result } = await exitIfSkipped(
-  mirror,
-  await mirror.sync('init', AbortSignal.timeout(3_600_000)),
-);
-
-logger.info(
-  `ICS advisory mirror init complete: ${result.recordsApplied} advisories applied across ${result.pagesFetched} pages (total ${result.total}).`,
-);
-await mirror.close();
-process.exit(0);
+let exitCode = 0;
+try {
+  const { result } = await exitIfSkipped(
+    mirror,
+    await mirror.sync('init', AbortSignal.timeout(3_600_000)),
+  );
+  logger.info(
+    `ICS advisory mirror init complete: ${result.recordsApplied} advisories applied across ${result.pagesFetched} pages (total ${result.total}).`,
+  );
+} catch (error) {
+  logger.warning(error instanceof Error ? error.message : String(error));
+  exitCode = 1;
+} finally {
+  await closeMirror(mirror);
+}
+process.exit(exitCode);

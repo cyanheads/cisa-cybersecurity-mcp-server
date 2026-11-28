@@ -32,6 +32,7 @@ import {
   presentSections,
   renderAdvisoryAcknowledgments,
   renderAdvisoryHeader,
+  renderAdvisoryNotes,
   renderAdvisoryProducts,
   renderAdvisoryReferences,
   renderAdvisoryRevisions,
@@ -49,7 +50,7 @@ const MISS_GUIDANCE =
 export const getAdvisoryTool = tool('cisa_get_advisory', {
   title: 'cisa_get_advisory',
   description:
-    'Read one CISA industrial control system advisory: product definitions and relationship component references; per-CVE CVSS score, vector, and CWE; vendor remediations, flags, and threats; sectors; and revision history. Large advisories return a section outline with byte sizes and vulnerability CVE IDs. Re-call with sections, cves for named vulnerabilities, or productIds for exact product definitions referenced by vulnerability status, scores, remediations, flags, or threats. Product IDs are case-sensitive; relationship selection does not expand components. Every response carries source URLs and attribution. Find advisory IDs with cisa_search_ics_advisories.',
+    'Read one CISA industrial control system advisory: product definitions and relationship component references; per-CVE CVSS score, vector, and CWE; vendor remediations, flags, and threats; document notes; sectors; and revision history. Large advisories return a section outline with byte sizes and vulnerability CVE IDs. Re-call with sections, cves for named vulnerabilities, or productIds for exact product definitions referenced by vulnerability status, scores, remediations, flags, or threats. Product IDs are case-sensitive; relationship selection does not expand components. Every response carries source URLs and attribution. Find advisory IDs with cisa_search_ics_advisories.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 
   input: z.object({
@@ -137,7 +138,7 @@ export const getAdvisoryTool = tool('cisa_get_advisory', {
     {
       reason: 'mirror_not_ready',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'The advisory index has never completed a full sync.',
+      when: 'The advisory index has neither completed a full sync nor finished a partial first sync with usable records.',
       retryable: true,
       recovery:
         'The ICS advisory index is still building; call cisa_list_reference with topic sources to check its progress, then retry this lookup.',
@@ -154,7 +155,7 @@ export const getAdvisoryTool = tool('cisa_get_advisory', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'A requested section is one this advisory does not carry.',
       recovery:
-        'Call this tool without sections to get the outline of the sections this advisory actually has, then request those by name.',
+        'Request a section listed in the error message, or omit sections to read the advisory.',
     },
     {
       reason: 'cves_need_vulnerabilities_section',
@@ -211,7 +212,7 @@ export const getAdvisoryTool = tool('cisa_get_advisory', {
     if (availability.status === 'not_ready') {
       throw ctx.fail(
         'mirror_not_ready',
-        'The ICS advisory index has not completed its first sync.',
+        'The ICS advisory index has no completed sync with usable records.',
       );
     }
 
@@ -336,6 +337,7 @@ export const getAdvisoryTool = tool('cisa_get_advisory', {
     if (result.kind) lines.push(`**Result kind:** ${result.kind}`, '');
     if (result.advisory) lines.push(...renderAdvisoryHeader(result.advisory));
     if (result.summary) lines.push(...renderAdvisorySummary(result.summary));
+    if (result.notes) lines.push(...renderAdvisoryNotes(result.notes));
     if (result.products) lines.push(...renderAdvisoryProducts(result.products));
     if (result.vulnerabilities)
       lines.push(...renderAdvisoryVulnerabilities(result.vulnerabilities));

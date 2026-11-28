@@ -387,13 +387,11 @@ function readNotes(value: unknown): AdvisoryNote[] {
   const notes: AdvisoryNote[] = [];
   for (const note of value) {
     if (!isRecord(note)) continue;
-    const text = str(note.text);
-    if (!text) continue;
-    const title = str(note.title);
+    if (typeof note.text !== 'string' || note.text.trim() === '') continue;
     notes.push({
       category: str(note.category) ?? 'other',
-      ...(title ? { title } : {}),
-      text,
+      ...(typeof note.title === 'string' ? { title: note.title } : {}),
+      text: note.text,
     });
   }
   return notes;
@@ -401,7 +399,7 @@ function readNotes(value: unknown): AdvisoryNote[] {
 
 /** Find a document note by folded title, tolerating case and spacing drift. */
 function noteByTitle(notes: AdvisoryNote[], folded: string): string | undefined {
-  return notes.find((note) => foldTitle(note.title) === folded)?.text;
+  return notes.find((note) => foldTitle(note.title) === folded)?.text.trim();
 }
 
 function readReferences(value: unknown): AdvisoryReference[] {
@@ -420,6 +418,12 @@ function readReferences(value: unknown): AdvisoryReference[] {
   return references;
 }
 
+const FIRST_CVSS_V4_CALCULATOR_PATHS = new Set([
+  '/cvss/calculator/4.0',
+  '/cvss/calculator/4-0',
+  '/cvss/calculator/v4-0',
+]);
+
 function readCvssV4Vector(references: AdvisoryReference[]): string | undefined {
   let vector: string | undefined;
   for (const reference of references) {
@@ -427,7 +431,7 @@ function readCvssV4Vector(references: AdvisoryReference[]): string | undefined {
     if (
       url?.protocol !== 'https:' ||
       (url.host !== 'www.first.org' && url.host !== 'first.org') ||
-      url.pathname !== '/cvss/calculator/4-0'
+      !FIRST_CVSS_V4_CALCULATOR_PATHS.has(url.pathname)
     ) {
       continue;
     }
@@ -581,7 +585,7 @@ export function normalizeAdvisory(raw: unknown, sourcePath: string): NormalizedA
     noteByTitle(documentNotes, 'advisory summary') ??
     noteByTitle(documentNotes, 'executive summary') ??
     noteByTitle(documentNotes, 'overview') ??
-    documentNotes.find((note) => note.category === 'summary')?.text;
+    documentNotes.find((note) => note.category === 'summary')?.text.trim();
 
   const riskEvaluation = noteByTitle(documentNotes, 'risk evaluation');
   const exploitability = noteByTitle(documentNotes, 'exploitability');
@@ -675,12 +679,17 @@ export function normalizeAdvisory(raw: unknown, sourcePath: string): NormalizedA
         known_not_affected: strings(status.known_not_affected),
         recommended: strings(status.recommended),
       },
-      notes: readNotes(entry.notes),
+      notes: readNotes(entry.notes).map(({ category, title, text }) => ({
+        category,
+        ...(title?.trim() ? { title: title.trim() } : {}),
+        text: text.trim(),
+      })),
     });
   }
 
   return {
     advisory,
+    ...(documentNotes.length ? { notes: documentNotes } : {}),
     summary,
     products: flattenProductTree(raw.product_tree),
     vulnerabilities,

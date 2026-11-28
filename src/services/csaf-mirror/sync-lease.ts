@@ -102,6 +102,13 @@ export function renewSyncLease(handle: SqliteHandle, owner: string, mode: SyncMo
   });
 }
 
+/** Fence the service's final metadata write inside the caller's SQLite transaction. */
+export function assertSyncLeaseOwner(handle: SqliteHandle, owner: string): void {
+  if (readLease(handle)?.owner !== owner) {
+    throw new Error('The advisory index sync lease changed before archive completion.');
+  }
+}
+
 /** Drop the lease if `owner` still holds it; a lease taken over by another owner is left alone. */
 export function releaseSyncLease(handle: SqliteHandle, owner: string): void {
   immediate(handle, () => {

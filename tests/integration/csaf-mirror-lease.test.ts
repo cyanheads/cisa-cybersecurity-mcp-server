@@ -403,6 +403,7 @@ describe('mirror lifecycle command resolution', () => {
             `
           export const INGEST_CONTENT_VERSION = 2;
           export const readIngestContentVersion = () => null;
+          export const readIngestCompletion = () => ({ archiveRetryRequired: false });
         `,
           );
         }

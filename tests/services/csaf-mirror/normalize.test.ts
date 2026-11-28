@@ -469,6 +469,56 @@ describe('buildAttribution', () => {
 });
 
 describe('normalizeAdvisory — whole document', () => {
+  it.each(['4.0', 'v4-0'])('reads an exact vector from FIRST /%s', (path) => {
+    const vector = 'CVSS:4.0/AV:N/AC:L/AT:P/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N';
+    const doc = normalizeAdvisory(
+      {
+        ...FULL_ADVISORY,
+        vulnerabilities: [
+          {
+            ...FULL_ADVISORY.vulnerabilities[0],
+            references: [{ url: `https://www.first.org/cvss/calculator/${path}#${vector}` }],
+          },
+        ],
+      },
+      '2026/icsa-26-260-07.json',
+    );
+    expect(doc?.vulnerabilities[0]?.cvssV4Vector).toBe(vector);
+    expect(doc && toMirrorRow(doc, '2026/icsa-26-260-07.json').maxCvss).toBe(9.8);
+  });
+
+  it('preserves document notes in source order with literal whitespace and optional title', () => {
+    const notes = [
+      { category: 'general', title: 'Workarounds', text: '  Use a VPN. \n\nKeep it patched.\n' },
+      { category: 'general', text: 'Leave this one untitled.' },
+      { category: 'general', title: 'Workarounds', text: 'Keep network access limited.' },
+    ];
+    const raw = { ...FULL_ADVISORY, document: { ...FULL_ADVISORY.document, notes } };
+    const doc = normalizeAdvisory(raw, '2026/icsa-26-260-07.json');
+    expect(doc).toHaveProperty('notes', notes);
+  });
+
+  it('derives legacy narrative fields with trimmed text and folded titles', () => {
+    const raw = {
+      ...FULL_ADVISORY,
+      document: {
+        ...FULL_ADVISORY.document,
+        notes: [
+          { category: 'general', title: '  Risk  Evaluation ', text: '  Assess the risk. \n' },
+        ],
+      },
+      vulnerabilities: [
+        {
+          ...FULL_ADVISORY.vulnerabilities[0],
+          notes: [{ category: 'general', text: '  A note.  ' }],
+        },
+      ],
+    };
+    const doc = normalizeAdvisory(raw, '2026/icsa-26-260-07.json');
+    expect(doc?.summary.riskEvaluation).toBe('Assess the risk.');
+    expect(doc?.vulnerabilities[0]?.notes).toEqual([{ category: 'general', text: 'A note.' }]);
+  });
+
   it('preserves vulnerability references and projects one distinct FIRST v4 vector', () => {
     const vector = 'CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:L/SC:N/SI:N/SA:N';
     const calculator = 'https://www.first.org/cvss/calculator/4-0#';
@@ -479,11 +529,17 @@ describe('normalizeAdvisory — whole document', () => {
         url: ' https://www.cve.org/CVERecord?id=CVE-2026-95102 ',
       },
       { category: 'external', summary: '', url: calculator + vector },
-      { category: 'external', url: calculator + encodeURIComponent(vector) },
+      {
+        category: 'external',
+        url: `https://www.first.org/cvss/calculator/4.0#${encodeURIComponent(vector)}`,
+      },
       {
         category: 'external',
         url: 'https://www.first.org.example/cvss/calculator/4-0#CVSS:4.0/AV:L',
       },
+      { category: 'external', url: 'http://www.first.org/cvss/calculator/4.0#CVSS:4.0/AV:L' },
+      { category: 'external', url: 'https://www.first.org/cvss/calculator/3.1#CVSS:4.0/AV:L' },
+      { category: 'external', url: 'https://www.first.org/cvss/calculator/v4-0#CVSS:4.0/AV:%XX' },
     ];
     const normalize = (refs: typeof references) =>
       normalizeAdvisory(
@@ -500,7 +556,10 @@ describe('normalizeAdvisory — whole document', () => {
     });
     const ambiguous = [
       ...references,
-      { category: 'external', url: calculator + vector.replace('AV:N', 'AV:L') },
+      {
+        category: 'external',
+        url: `https://www.first.org/cvss/calculator/v4-0#${vector.replace('AV:N', 'AV:L')}`,
+      },
     ];
     expect(normalize(ambiguous)?.references).toEqual(ambiguous);
     expect(normalize(ambiguous)?.cvssV4Vector).toBeUndefined();

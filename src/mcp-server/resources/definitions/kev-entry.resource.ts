@@ -6,7 +6,8 @@
  */
 
 import { resource, z } from '@cyanheads/mcp-ts-core';
-import { notFound } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { KevFreshnessSchema } from '@/mcp-server/schemas/kev-freshness.js';
 import {
   CveIdInputSchema,
   KevRecordSchema,
@@ -23,10 +24,10 @@ export const kevEntryResource = resource('cisa://kev/{cveId}', {
   name: 'kev-entry',
   title: TITLE,
   description:
-    'One entry from the CISA Known Exploited Vulnerabilities catalog, addressed by CVE ID — the same record shape cisa_check_cve_status returns, including the federal remediation deadline, the directive cited, ransomware and forensic-triage flags, and the references parsed from the entry notes. Listing returns the 30 most recently added entries.',
+    'One entry from the CISA Known Exploited Vulnerabilities catalog, addressed by CVE ID, with its federal remediation deadline, directive, ransomware and forensic-triage flags, references from the entry notes, and catalog freshness. Listing returns the 30 most recently added entries.',
   mimeType: 'application/json',
-  /* Public-domain data, byte-identical per tenant, refreshed on a 30-minute poll. */
-  cacheHint: { ttlMs: 1_800_000, cacheScope: 'public' },
+  /* Verification can change on any refresh, independently of the entry. */
+  cacheHint: { ttlMs: 0, cacheScope: 'private' },
 
   params: z.object({
     cveId: CveIdInputSchema.describe(
@@ -34,20 +35,43 @@ export const kevEntryResource = resource('cisa://kev/{cveId}', {
     ),
   }),
 
-  output: KevRecordSchema,
+  output: KevRecordSchema.extend({ kevFreshness: KevFreshnessSchema }).describe(
+    'One KEV entry with the verification status of the catalog that supplied it.',
+  ),
+
+  errors: [
+    {
+      reason: 'kev_entry_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'A valid CVE ID is absent from the held KEV catalog snapshot.',
+      retryable: false,
+      recovery:
+        'Call cisa_check_cve_status for batch membership or cisa_get_ssvc for additional evidence about the CVE.',
+    },
+    {
+      reason: 'catalog_unavailable',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'No KEV catalog snapshot is held and the fetch from cisa.gov failed.',
+      retryable: true,
+      thrownBy: 'service',
+      recovery:
+        'Call cisa_list_reference with topic sources to check the catalog state, then retry this resource read.',
+    },
+  ],
 
   async handler(params, ctx) {
     const catalog = getKevCatalog();
-    const snapshot = await catalog.snapshot(ctx);
+    const { snapshot, kevFreshness } = await catalog.view(ctx);
     const { cveId } = params;
     const record = snapshot.byId.get(cveId);
     if (!record) {
-      throw notFound(
-        `${cveId} is not in the KEV catalog. Absence is not a statement about severity — KEV lists only vulnerabilities CISA has confirmed are exploited in the wild.`,
-        { cveId },
+      throw ctx.fail(
+        'kev_entry_not_found',
+        `${cveId} is absent from the held KEV snapshot. Absence is not a statement about severity — KEV lists only vulnerabilities CISA has confirmed are exploited in the wild.${kevFreshness.stale ? ' The latest catalog check failed. This snapshot cannot confirm current absence.' : ''}`,
+        { cveId, kevFreshness },
       );
     }
-    return toKevRecordOutput(record, catalog.asOf());
+    return { ...toKevRecordOutput(record, catalog.asOf()), kevFreshness };
   },
 
   list: () => {

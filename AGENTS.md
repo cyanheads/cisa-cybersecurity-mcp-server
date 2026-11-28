@@ -2,7 +2,7 @@
 
 **Server:** cisa-cybersecurity-mcp-server
 **Version:** 0.5.0
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.22`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.24`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
 **Zod:** ^4.6.7
@@ -26,7 +26,7 @@ Four keyless CISA datasets, all read-only, served over seven tools, two dataset 
 | `cisa_search_ics_advisories` | `csaf-mirror` + `kev-catalog`. FTS5 plus indexed filters over the local index; KEV membership joins the in-memory snapshot and is awaited only under `inKev` — otherwise best-effort, so a KEV outage never fails an advisory search. |
 | `cisa_get_advisory` | `csaf-mirror`. `outlineOnOverflow` at `ADVISORY_OUTLINE_BUDGET` (24 KB), `selectSections` on the re-call, `cves` narrowing vulnerabilities, and exact case-sensitive `productIds` narrowing products. Nonempty selectors imply their targets; explicit sections must include them. |
 | `cisa_get_alerts` | `cisa-feeds`. Up to 30 items per call from the available feed window. Full detail expands capped descriptions without an advisory ID. |
-| `cisa://kev/{cveId}` | `kev-catalog`. Same record shape `cisa_check_cve_status` returns. |
+| `cisa://kev/{cveId}` | `kev-catalog`. A full membership record with `kevFreshness`. Resource errors distinguish an absent entry from an unavailable catalog. |
 | `cisa://advisory/{advisoryId}` | `csaf-mirror`. The same overflow treatment as the tool's no-`sections` call. |
 | `cisa-cybersecurity-guide` skill resource | Root `skills/cisa-cybersecurity-guide/SKILL.md`, exposed through `createApp({ skills: 'skills' })`. Vulnerability triage, advisory applicability, and evidence coverage workflows. |
 
@@ -46,16 +46,16 @@ No prompts: every workflow here is a direct lookup or a filtered search the tool
 - Five read tools advertise a 1,000 hard ceiling and share workload caps in `src/mcp-server/read-limits.ts`: CVE status 200, SSVC 50, KEV search 100, ICS search 50, alerts 30. `CISA_CLAMP_OVERSIZED_INPUTS=true` bounds requests with explicit batch `unprocessedIds` or page continuation; false throws non-retryable `read_limit_exceeded`. Clamping logs and increments `mcp.cisa.input.normalized`; counts cover processed CVEs only.
 - KEV continuation takes the offset from its cursor and the page size from the current request. Alert continuation binds feed and GUID within the available current or cached window. An unavailable anchor gives empty items and restart guidance, never an inferred eviction or historical completeness claim.
 - SSVC results expose `outcome`; `fetch_failed` counts toward `failedCount`, never `notFoundCount`. Partial failures cannot support a notice claiming no SSVC exists; all processed lookups failing remains retryable `enrichment_source_unavailable`.
-- Both advisory outline arms retain the complete `advisory` header, including URLs and attribution. Remediations, flags, and threats retain `groupIds`; grouped `productIds` union direct IDs with group members in document order, while direct-only arrays keep their order and duplicates. Unresolved references remain unresolved. Ingest content version 4 backfills vulnerability references, FIRST CVSS v4 vectors, and vendor advisory search data on unchanged documents. Fields introduced by re-ingest stay optional on older rows.
+- Both advisory outline arms retain the complete `advisory` header, including URLs and attribution. Remediations, flags, and threats retain `groupIds`; grouped `productIds` union direct IDs with group members in document order, while direct-only arrays keep their order and duplicates. Unresolved references remain unresolved. Ingest content version 4 backfills vulnerability references, FIRST CVSS v4 vectors, and vendor advisory search data on unchanged documents. Ingest content version 5 backfills document-wide notes and recognizes the additional FIRST calculator paths. Fields introduced by re-ingest stay optional on older rows.
 - Boot never depends on the advisory corpus. KEV, SSVC, and alert tools serve from the first request; the index seeds in the background and reports `mirror_not_ready` until it lands.
 - An HTML body on a JSON or XML route is `ServiceUnavailable`, never `SerializationError` — cisa.gov serves a Drupal error page transiently, and a parse-error classification makes a recoverable outage look like a data-shape defect.
 - A not-yet-seeded index throws rather than returning an empty result: an empty page asserts that nothing matches.
-- KEV snapshots are validated whole before replacement: reject unusable membership rows, duplicate normalized CVEs, and inconsistent envelopes/counts. Failed refreshes retain the last valid membership and Last-Modified; cold failure is retryable `catalog_unavailable`. Sparse optional fields remain supported.
+- KEV snapshots are validated whole before replacement: reject unusable membership rows, duplicate normalized CVEs, and inconsistent envelopes/counts. Failed refreshes retain the last valid membership and Last-Modified; the snapshot's `kevFreshness` records attempts and successful verification. A cold failure is retryable `catalog_unavailable`. Sparse optional fields remain supported.
 - Feed reads report `fetchedAt` and `stale` on both surfaces. Refresh failure retains the cached window with safe retry guidance; stale emptiness never establishes current absence. All attempts/backoff share a 45-second deadline; caller cancellation never becomes fallback success.
 - All nine date input filters share `CalendarDateInputSchema` (`z.iso.date()`); preserve output date patterns and handler range-order errors.
 - An index store that cannot be opened is `mirror_unavailable` (`ConfigurationError`, non-retryable), never the raw filesystem error: caller-facing text never carries the index path, and resource listing and completion degrade to empty so `resources/list` keeps serving the KEV entries.
 - Transient `SQLITE_BUSY`/`SQLITE_LOCKED` open failures, including extended variants on the cause chain, are `mirror_busy` (`ServiceUnavailable`, retryable). They recover without a restart; listing/completion still degrade to empty and `sources` reports `busy` without the path.
-- A partial refresh retains applied rows and its ingested high-water `checkpoint`, but preserves `lastCompletedAt`, `lastSuccessfulCheckpoint`, and the prior manifest ETag. `sources` reports `partial` and `failedDocumentCount`; document/coverage counts follow row mutations, including another process's partial updates. Refresh rejects a never-completed index under its lease before upstream I/O.
+- Partial seeds and refreshes retain applied rows, their ingested high-water `checkpoint` and the prior successful-completion markers. A mixed first seed can serve its usable rows. Zero hits disclose missing coverage. Retry an incomplete archive with `init` and an incomplete manifest with `refresh`.
 - Closing cancels pending boot preflight, active sync, and first-seed retries before closing the store. An automatic first seed skipped under contention rechecks with an unref'd delay capped at five seconds until ready or closed; a seed that fails waits for the next scheduled pass instead. Cron `off` does not disable the recheck, while auto-init false does.
 - Two processes never sync one index at once. Seed and refresh go through `CsafMirrorService.sync()`, whose `mirror_meta` lease (`sync-lease.ts`) covers preflight and coordinates with older server and CLI versions; the framework lease additionally fences page and state commits. Never call `mirrorInstance.runSync()` directly outside tests.
 - Raise `INGEST_CONTENT_VERSION` (`src/services/csaf-mirror/ingest.ts`) whenever ingest would store different content for a document upstream has not revised — a row field, the stored document, a junction table. `refresh` never revisits an unchanged document, so without the bump the change never reaches an existing index. A new auxiliary table also needs a migration and a raised store-spec `version`.
@@ -180,37 +180,7 @@ Shared output shapes and their renderers live in `src/mcp-server/schemas/` — `
 
 ### Resource
 
-`src/mcp-server/resources/definitions/kev-entry.resource.ts`, trimmed:
-
-```ts
-import { resource, z } from '@cyanheads/mcp-ts-core';
-import { notFound } from '@cyanheads/mcp-ts-core/errors';
-import { CveIdInputSchema, KevRecordSchema, toKevRecordOutput } from '@/mcp-server/schemas/kev-record.js';
-import { getKevCatalog } from '@/services/kev-catalog/kev-catalog-service.js';
-
-export const kevEntryResource = resource('cisa://kev/{cveId}', {
-  name: 'kev-entry',
-  title: 'KEV catalog entry',
-  description: 'One entry from the CISA Known Exploited Vulnerabilities catalog, addressed by CVE ID — …',
-  mimeType: 'application/json',
-  /* Public-domain data, byte-identical per tenant, refreshed on a 30-minute poll. */
-  cacheHint: { ttlMs: 1_800_000, cacheScope: 'public' },
-
-  params: z.object({ cveId: CveIdInputSchema.describe('The CVE identifier to look up.') }),
-  output: KevRecordSchema,
-
-  async handler(params, ctx) {
-    const catalog = getKevCatalog();
-    const snapshot = await catalog.snapshot(ctx);
-    const record = snapshot.byId.get(params.cveId);
-    if (!record) throw notFound(`${params.cveId} is not in the KEV catalog. …`, { cveId: params.cveId });
-    return toKevRecordOutput(record, catalog.asOf());
-  },
-
-  list: () => ({ resources: /* the 30 most recently added entries */ [] }),
-  complete: { cveId: /* up to 100 CVE IDs from the snapshot */ () => [] },
-});
-```
+See `src/mcp-server/resources/definitions/kev-entry.resource.ts` for a resource with declared error reasons, recovery guidance and snapshot-backed listing and completion. Its `handler` reads membership and freshness together. Keep both `list` and `complete` free of upstream I/O.
 
 ### Server config
 
@@ -255,9 +225,9 @@ The index default is never relative to the working directory: some clients start
 
 All eight `CISA_*` variables are optional — every source is keyless and every tunable has a working default, including `CISA_CLAMP_OVERSIZED_INPUTS=true`. The server runs correctly with none set. Adding one means updating the schema above, `.env.example`, `server.json` `environmentVariables[]` (both package entries), `manifest.json` (`mcp_config.env` + `user_config`), and both legacy plugin environment surfaces (`.claude-plugin/plugin.json` and `.codex-plugin/mcp.json`). Keep the names and defaults aligned.
 
-`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`CISA_CSAF_MIRROR_PATH`) not the path (`csafMirrorPath`). Throws `ConfigurationError`, which the framework prints as a clean startup banner.
+`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`CISA_CSAF_MIRROR_PATH`) not the path (`csafMirrorPath`). The framework prints a `ConfigurationError` from `setup()` as a startup banner. A call at import time exits with the raw stack.
 
-For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false/1/0/yes/no/on/off` and rejects anything else, so `=false` actually disables.
+Use `z.stringbool()` for env flags. It accepts `true/false`, `1/0`, `yes/no`, `on/off`, `y/n`, and `enabled/disabled` in any case and rejects other values. `z.coerce.boolean()` reads the string `"false"` as true.
 
 ### Server identity and instructions
 
@@ -315,6 +285,8 @@ Handlers receive a unified `ctx` object. Key properties:
 
 Handlers throw — the framework catches, classifies, and formats.
 
+A declared `retryable` appears in `data.retryable` for handler and service failures that carry the declared `reason`. A value supplied by the throw takes precedence.
+
 **Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
 
 ```ts
@@ -347,7 +319,7 @@ throw new Error('Item not found');           // → NotFound
 throw new Error('Invalid query format');     // → ValidationError
 
 // McpError — when no factory exists for the code
-import { McpError, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 throw new McpError(JsonRpcErrorCode.InitializationFailed, 'Connection failed', { pool: 'primary' });
 ```
 
@@ -549,7 +521,7 @@ Credit outside reporters in the changelog, release PR, and annotated tag using t
 ```ts
 // Framework — z is re-exported, no separate zod import needed
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { McpError, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 
 // Server's own code — via path alias
 import { getMyService } from '@/services/my-domain/my-service.js';

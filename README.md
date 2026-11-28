@@ -92,17 +92,18 @@ Both data resources are fully covered by the tools above. The [CISA cybersecurit
 
 - Full-text `q` over titles, vendor names, product names, and originating vendor advisory summaries, plus `vendor`, `product` (case-insensitive substrings, at least two characters after trimming), `cve`, `cwe`, `inKev`, `cvssMin` / `cvssMax`, `severity`, `sector`, `series` (`ICSA` / `ICSMA`), `publisher` (`coordinator` / `other`), `publishedFrom` / `publishedTo`, `revisedFrom` / `revisedTo`; sorts by `revised` (default), `published`, `maxCvss`, or `relevance` (needs `q`); up to 50 per page (default 20) with an opaque `cursor`
 - Republished advisories include `vendorAdvisories` when the source document identifies originating vendor references. A notice flags incomplete coverage of vendor advisory text while an older index re-ingests
-- Results carry `advisoryId`, up to 20 `cves` with `cveCount`, `kevCves`, `maxCvss` with `severityDerived`, `sectors`, `url`, `csafUrl`, and `attribution`, plus `totalCount` and `appliedFilters`; a zero-hit result names the filter responsible. If the KEV snapshot isn't loaded, `kevCves` is left out and says so. Non-final pages point to the cursor and suggest a larger limit only below the 50-row maximum
+- Results carry `advisoryId`, up to 20 `cves` with `cveCount`, `kevCves`, `maxCvss` with `severityDerived`, `sectors`, `url`, `csafUrl`, and `attribution`, plus `totalCount` and `appliedFilters`; a zero-hit result explains the applied filters or reports incomplete index coverage. If the KEV snapshot isn't loaded, `kevCves` is left out and says so. Non-final pages point to the cursor and suggest a larger limit only below the 50-row maximum
 - Typed errors: `mirror_not_ready`, `mirror_busy`, and `catalog_unavailable` (retryable), `mirror_unavailable`, `invalid_cvss_range`, `invalid_date_range`, `relevance_sort_without_query`, `empty_search_text`
 
 ---
 
 ### `cisa_get_advisory` <sub>tool</sub>
 
-- `advisoryId` (optional revision suffix), optional `sections` (`advisory`, `summary`, `products`, `vulnerabilities`, `revisionHistory`, `references`, `acknowledgments`), `cves` to pick vulnerability entries, and `productIds` to pick exact, case-sensitive product definitions; `cves` and `productIds` imply their sections
-- Returns `kind: "full"`, or `kind: "outline"` (per-section byte sizes plus the CVE IDs) when a read without `sections` exceeds 24,000 bytes; re-call with `sections`. Both arms retain advisory identity, source links, and attribution
+- `advisoryId` (optional revision suffix), optional `sections` (`advisory`, `summary`, `notes`, `products`, `vulnerabilities`, `revisionHistory`, `references`, `acknowledgments`), `cves` to pick vulnerability entries, and `productIds` to pick exact, case-sensitive product definitions; `cves` and `productIds` imply their sections
+- Returns `kind: "full"`, or `kind: "outline"` (per-section size estimates plus the CVE IDs) when a read without `sections` exceeds 24,000 serialized UTF-16 code units; re-call with `sections`. Both arms retain advisory identity, source links, and attribution
 - Vulnerability entries retain applicability `flags` and `threats`; remediations, flags, and threats resolve referenced product groups into `productIds` and keep `groupIds`. Undefined groups remain visible without invented product definitions
 - Vulnerability entries include their own `references` separately from the advisory's document-level references. `cvssV4Vector` is present when FIRST calculator links for that vulnerability identify one unambiguous CVSS v4 vector
+- Request `sections: ["notes"]` for document-wide vendor workarounds and recommendations. Per-CVE remediations remain under `vulnerabilities`.
 - An ID not in the index returns `found: false` with `guidance`, `indexCheckpoint`, and `indexLastSyncedAt`; the guidance names indexed revisions with the same base ID and notes when the advisory may be newer than the index. It never substitutes a different advisory
 - Typed errors: `mirror_not_ready` and `mirror_busy` (retryable), `mirror_unavailable`, `unknown_section`, `unknown_cve`, `cves_need_vulnerabilities_section`, `unknown_product_id`, `product_ids_need_products_section`
 
@@ -118,14 +119,14 @@ Both data resources are fully covered by the tools above. The [CISA cybersecurit
 
 ### `cisa://kev/{cveId}` <sub>resource</sub>
 
-- One KEV record as `application/json`, the same shape as a `cisa_check_cve_status` result under the default `detail: "full"`; a CVE not in KEV is a not-found error
+- One KEV record as `application/json`, with snapshot freshness. An absent CVE returns `kev_entry_not_found` with guidance for batch membership or SSVC lookup. A cold source failure returns retryable `catalog_unavailable` with a source-status lookup.
 - Listing returns the 30 most recently added entries, each named by CVE ID and vulnerability name. `cveId` completes from the snapshot, up to 100 suggestions
 
 ---
 
 ### `cisa://advisory/{advisoryId}` <sub>resource</sub>
 
-- One flattened advisory as `application/json`, with the same 24,000-byte outline-on-overflow as `cisa_get_advisory`; the template takes no `sections`, `cves`, or `productIds`, so follow an outline up with the tool
+- One flattened advisory as `application/json`, with the same serialized-size threshold as `cisa_get_advisory`; the template takes no `sections`, `cves`, or `productIds`, so follow an outline up with the tool
 - Listing returns the 30 most recently revised advisories, each named by advisory ID and advisory title. `advisoryId` completes from the index, up to 100 suggestions
 
 ## Features
@@ -136,7 +137,7 @@ CISA-specific:
 
 - Four public sources, no account or key: the KEV JSON feed, Vulnrichment, the CSAF ICS advisory repository, and CISA's RSS feeds
 - None of them offers search, so filters run locally: KEV from an in-memory snapshot polled for changes, ICS advisories from a SQLite index with FTS5. Date filters take real calendar dates in `YYYY-MM-DD`
-- A bad KEV refresh is rejected and the last valid snapshot stays in use; with none, reads return retryable `catalog_unavailable`
+- After a failed KEV refresh, membership and prioritization results disclose when the retained snapshot was last verified. A cold read without a usable catalog returns retryable `catalog_unavailable`.
 - The KEV, SSVC, and alert tools serve from the first request while the advisory index seeds in the background
 - BOD 26-04 Table 1 ships as data, so a computed timeline is a table lookup over published decision points. It is not a compliance determination, and it is reported beside CISA's KEV due date, never reconciled with it
 
@@ -144,7 +145,7 @@ Agent-friendly output:
 
 - Provenance on every response: the KEV `catalog` version and `asOf` date, the index checkpoint behind a search, and `url`, `csafUrl`, and `attribution` on every advisory
 - Discriminated outputs: a three-state `directive`, typed `references[].kind`, `found` / `inKev` booleans, `severityDerived` on a band upstream never published, and typed error reasons with recovery hints
-- Empty results and upstream gaps explain themselves: a zero-hit search names the filter responsible, and filters that hit a known gap (sector notes only from 2017, CVSS v2-only advisories, no KEV revision timestamps) say so. See [Known Limitations](./docs/design.md#known-limitations)
+- A zero-hit search can explain which filters exclude rows. An incomplete advisory index reports the coverage gap. Sector and CVSS filters disclose where the source lacks the fields they use. See [Known Limitations](./docs/design.md#known-limitations).
 
 ## Getting started
 
@@ -263,7 +264,7 @@ Oversized read limits are bounded to each tool's workload cap, with notices when
 | `CISA_CLAMP_OVERSIZED_INPUTS` | Bound oversized reads and return batch remainders; `false` rejects over-cap requests. | `true` |
 | `CISA_KEV_REFRESH_CRON` | Cron for the KEV refresh poll; `off` disables it. | `*/30 * * * *` |
 | `CISA_CSAF_MIRROR_PATH` | Path to the ICS advisory SQLite index. | `<user cache dir>/cisa-cybersecurity-mcp-server/csaf.sqlite3` |
-| `CISA_CSAF_MIRROR_AUTO_INIT` | Seed the index in the background on first run. | `true` |
+| `CISA_CSAF_MIRROR_AUTO_INIT` | Automatically build a new index and retry incomplete or content-stale archive seeds. | `true` |
 | `CISA_CSAF_REFRESH_CRON` | Cron for the advisory refresh (also runs once at startup); `off` disables both. | `17 */6 * * *` |
 | `CISA_VULNRICHMENT_CACHE_TTL_SECONDS` | TTL for a cached SSVC record. | `21600` |
 | `CISA_FEED_CACHE_TTL_SECONDS` | TTL for a parsed RSS feed window. | `900` |
@@ -315,7 +316,7 @@ bun run mirror:refresh   # requires a completed mirror:init; fetches changed doc
 bun run mirror:verify    # readiness, sync status, checkpoint, count, content version, SQLite integrity; non-zero on failure
 ```
 
-A transient SQLite lock returns retryable `mirror_busy`; retry shortly. After a partial refresh, applied rows stay readable and failed documents are retried next time; `sources` reports `syncStatus: partial` and `failedDocumentCount`, and `mirror:refresh` and `mirror:verify` exit non-zero.
+An initialized index can serve reads during another process's write transaction. If a transient SQLite lock prevents an initialization write, retry after `mirror_busy`. A partial seed or refresh leaves usable rows readable. Check `syncStatus` and `failedDocumentCount` under `sources` before using a zero-hit search to rule out an advisory. Run `mirror:init` again after a partial seed, or `mirror:refresh` after a partial incremental update. Both commands and `mirror:verify` exit non-zero for partial results.
 
 Older indexes re-ingest in the background when auto-init is enabled. If you manage the index manually, run `mirror:init` to reprocess unchanged advisories when the content version advances.
 

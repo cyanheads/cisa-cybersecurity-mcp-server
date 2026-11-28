@@ -83,10 +83,7 @@ describe('startBackgroundRefresh', () => {
     const http = createFetchMock([{ match: CSAF_ARCHIVE_URL, respond: () => archive() }]);
     http.install();
     try {
-      await getCsafMirror().mirrorInstance.runSync({
-        mode: 'init',
-        signal: AbortSignal.timeout(30_000),
-      });
+      await getCsafMirror().sync('init', AbortSignal.timeout(30_000));
     } finally {
       http.restore();
     }
@@ -163,6 +160,44 @@ describe('startBackgroundRefresh', () => {
       await requestsDuring(() => startBackgroundRefresh(options()));
       const urls = await requestsDuring(() => job('csaf-mirror-refresh').task.execute());
       expect(urls).toEqual([CSAF_CHANGES_URL]);
+    });
+
+    it('the advisory job retries the full archive after a partial boot seed', async () => {
+      const mirror = getCsafMirror();
+      const initial = createFetchMock([
+        {
+          match: CSAF_ARCHIVE_URL,
+          respond: () =>
+            buildTarGzResponse([
+              {
+                name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-260-07.json',
+                data: JSON.stringify(FULL_ADVISORY),
+              },
+              {
+                name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-260-08.json',
+                data: '{invalid',
+              },
+            ]),
+        },
+      ]);
+      initial.install();
+      try {
+        await startBackgroundRefresh(options({ csafMirrorAutoInit: true }));
+      } finally {
+        initial.restore();
+      }
+      expect(await mirror.state()).toMatchObject({
+        ready: true,
+        syncStatus: 'partial',
+        failedDocumentCount: 1,
+      });
+      const run = () => job('csaf-mirror-refresh').task.execute();
+      expect(await requestsDuring(run)).toEqual([CSAF_ARCHIVE_URL]);
+      expect(await mirror.state()).toMatchObject({
+        syncStatus: 'complete',
+        failedDocumentCount: 0,
+      });
+      expect(await requestsDuring(run)).toEqual([CSAF_CHANGES_URL]);
     });
 
     it('the advisory job never refreshes an index that has never completed a sync', async () => {

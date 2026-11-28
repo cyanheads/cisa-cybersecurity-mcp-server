@@ -180,6 +180,74 @@ describe('KevCatalogService', () => {
     }
   });
 
+  it('cancels a cold waiter without cancelling the shared fetch for a peer', async () => {
+    const started = Promise.withResolvers<AbortSignal>();
+    const feed = Promise.withResolvers<Response>();
+    const http = createFetchMock([
+      {
+        match: KEV_FEED_URL,
+        respond: (request) => {
+          started.resolve(request.signal);
+          return feed.promise;
+        },
+      },
+    ]);
+    http.install();
+    try {
+      const catalog = getKevCatalog();
+      const controller = new AbortController();
+      const first = catalog.snapshot(createMockContext({ signal: controller.signal }));
+      const rejection = expect(first).rejects.toMatchObject({ name: 'AbortError' });
+      const fetchSignal = await started.promise;
+      const second = catalog.snapshot(createMockContext());
+      try {
+        controller.abort();
+        expect(fetchSignal.aborted).toBe(false);
+        await rejection;
+      } finally {
+        feed.resolve(new Response(buildKevFeedBody()));
+        await expect(second).resolves.toMatchObject({ count: 5 });
+      }
+      expect(http.calls).toHaveLength(1);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('aborts the underlying fetch when its last waiter cancels and lets the next reader start again', async () => {
+    const started = Promise.withResolvers<AbortSignal>();
+    const abandoned = Promise.withResolvers<Response>();
+    let attempts = 0;
+    const http = createFetchMock([
+      {
+        match: KEV_FEED_URL,
+        respond: (request) => {
+          if (++attempts > 1) return new Response(buildKevFeedBody());
+          started.resolve(request.signal);
+          return abandoned.promise;
+        },
+      },
+    ]);
+    http.install();
+    try {
+      const catalog = getKevCatalog();
+      const before = catalog.state();
+      const controller = new AbortController();
+      const pending = catalog.snapshot(createMockContext({ signal: controller.signal }));
+      const rejection = expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+      const fetchSignal = await started.promise;
+      controller.abort();
+      await rejection;
+      expect(fetchSignal.aborted).toBe(true);
+      expect(catalog.state()).toEqual(before);
+      await expect(catalog.snapshot(createMockContext())).resolves.toMatchObject({ count: 5 });
+      expect(http.calls).toHaveLength(2);
+    } finally {
+      abandoned.resolve(new Response(null, { status: 403 }));
+      http.restore();
+    }
+  });
+
   it('retains membership and Last-Modified after an invalid refresh, then recovers', async () => {
     vi.useFakeTimers();
     let body = buildKevFeedBody();
@@ -208,6 +276,13 @@ describe('KevCatalogService', () => {
       expect(catalog.currentSnapshot()).toBe(original);
       expect(await catalog.search({}, 'dateAdded', 'asc', ctx)).toHaveLength(5);
       expect(catalog.state().lastModified).toBe(original.lastModified);
+      expect(catalog.state()).toMatchObject({
+        kevFreshness: {
+          stale: true,
+          lastAttemptedAt: expect.any(String),
+          lastVerifiedAt: original.fetchedAt,
+        },
+      });
       initVulnrichment({ cacheTtlSeconds: 100, timeoutMs: 5000 });
       const check = await runToolContract(checkCveStatusTool, { cveIds: ['CVE-2026-00001'] });
       const search = await runToolContract(searchKevTool, { vendorProject: 'acme' });
@@ -216,9 +291,18 @@ describe('KevCatalogService', () => {
         expect(result.isError).not.toBe(true);
         expect(JSON.stringify(result.structuredContent)).toContain('"inKev":true');
         expect(JSON.stringify(result.content)).toContain('In KEV:** yes');
+        expect(result.structuredContent).toMatchObject({
+          kevFreshness: { stale: true, lastVerifiedAt: original.fetchedAt },
+        });
+        expect(JSON.stringify(result.content)).toContain('KEV freshness');
+        expect(JSON.stringify(result.content)).toContain(original.fetchedAt);
       }
-      const resource = await kevEntryResource.handler({ cveId: 'CVE-2026-00001' }, ctx);
+      const resource = await kevEntryResource.handler(
+        { cveId: 'CVE-2026-00001' },
+        createMockContext({ errors: kevEntryResource.errors }),
+      );
       expect(resource.inKev).toBe(true);
+      expect(resource).toMatchObject({ kevFreshness: { stale: true } });
       body = buildKevFeedBody([
         { cveID: 'CVE-2026-99999', dateAdded: '2026-09-01', dueDate: '2026-09-04' },
       ]);
@@ -228,6 +312,7 @@ describe('KevCatalogService', () => {
       );
       expect(catalog.currentSnapshot()?.byId.has('CVE-2026-99999')).toBe(true);
       expect(catalog.state().lastModified).toBe(lastModified);
+      expect(catalog.state()).toMatchObject({ kevFreshness: { stale: false } });
     } finally {
       http.restore();
     }
@@ -258,7 +343,8 @@ describe('KevCatalogService', () => {
     }
   }, 20000);
 
-  it('a 304 response leaves the snapshot in place and only advances lastCheckedAt', async () => {
+  it('a conditional 304 verifies and recovers the held snapshot without replacing it', async () => {
+    vi.useFakeTimers({ now: new Date('2026-09-10T00:00:00Z') });
     const ctx = createMockContext();
     const catalog = getKevCatalog();
 
@@ -282,12 +368,39 @@ describe('KevCatalogService', () => {
       httpFirst.restore();
     }
 
+    let status = 403;
     const httpSecond = createFetchMock([
-      { match: KEV_FEED_URL, respond: new Response(null, { status: 304 }) },
+      { match: KEV_FEED_URL, respond: () => new Response(null, { status }) },
     ]);
     httpSecond.install();
     try {
+      vi.setSystemTime(new Date('2026-09-10T00:30:00Z'));
       await catalog.refresh(ctx);
+      const stale = catalog.state();
+      expect(stale.kevFreshness).toEqual({
+        lastAttemptedAt: '2026-09-10T00:30:00.000Z',
+        lastVerifiedAt: '2026-09-10T00:00:00.000Z',
+        stale: true,
+      });
+      const captured = await catalog.view(ctx);
+      expect(captured.snapshot).toBe(snapshotBefore);
+      expect(captured.kevFreshness).toBe(stale.kevFreshness);
+
+      const cancelled = new AbortController();
+      cancelled.abort();
+      await expect(
+        catalog.refresh(createMockContext({ signal: cancelled.signal })),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+      expect(catalog.state()).toEqual(stale);
+      expect(httpSecond.calls).toHaveLength(1);
+
+      status = 304;
+      vi.setSystemTime(new Date('2026-09-10T01:00:00Z'));
+      await catalog.refresh(ctx);
+      expect(httpSecond.calls.at(-1)?.request.headers.get('if-modified-since')).toBe(
+        snapshotBefore?.lastModified,
+      );
+      expect(captured.kevFreshness.stale).toBe(true);
     } finally {
       httpSecond.restore();
     }
@@ -296,6 +409,11 @@ describe('KevCatalogService', () => {
     expect(state.count).toBe(5);
     expect(state.catalogVersion).toBe('2026.09.18');
     expect(state.lastCheckedAt).not.toBeNull();
+    expect(state.kevFreshness).toEqual({
+      lastAttemptedAt: '2026-09-10T01:00:00.000Z',
+      lastVerifiedAt: '2026-09-10T01:00:00.000Z',
+      stale: false,
+    });
     /* Same snapshot object — the 304 branch never rebuilt it. */
     expect(catalog.currentSnapshot()).toBe(snapshotBefore);
   });

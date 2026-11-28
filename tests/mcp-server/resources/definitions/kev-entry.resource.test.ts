@@ -5,8 +5,9 @@
  * @module tests/mcp-server/resources/definitions/kev-entry.resource.test
  */
 
-import { McpError } from '@cyanheads/mcp-ts-core/errors';
-import { createFetchMock, createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { createMockContext as baseContext, createFetchMock } from '@cyanheads/mcp-ts-core/testing';
+import { createWorkerHandler } from '@cyanheads/mcp-ts-core/worker';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { kevEntryResource } from '@/mcp-server/resources/definitions/kev-entry.resource.js';
 import {
@@ -23,6 +24,40 @@ import { buildKevFeedBody } from '../../../fixtures/kev-feed.js';
  * ignores. Both are compile-time-only frictions, not runtime behavior. */
 const kevParams = kevEntryResource.params as NonNullable<typeof kevEntryResource.params>;
 const listExtra = {} as Parameters<NonNullable<typeof kevEntryResource.list>>[0];
+const createMockContext = (uri?: URL) =>
+  baseContext({ ...(uri ? { uri } : {}), errors: kevEntryResource.errors });
+
+/** Exercise recovery after the resource factory has decorated the JSON-RPC error. */
+async function readKevResource(cveId: string): Promise<unknown> {
+  const handler = createWorkerHandler({ name: 'kev-resource-test', resources: [kevEntryResource] });
+  const uri = `cisa://kev/${cveId}`;
+  const protocol = '2026-07-28';
+  const request = new Request('http://localhost/mcp', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json, text/event-stream',
+      'MCP-Protocol-Version': protocol,
+      'Mcp-Method': 'resources/read',
+      'Mcp-Name': uri,
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'resources/read',
+      params: {
+        uri,
+        _meta: {
+          'io.modelcontextprotocol/protocolVersion': protocol,
+          'io.modelcontextprotocol/clientCapabilities': {},
+        },
+      },
+    }),
+  });
+  const response = await handler.fetch(request, { MCP_AUTH_MODE: 'none' }, {});
+  expect(response.status).toBe(200);
+  return response.json();
+}
 
 async function loadCatalog() {
   const http = createFetchMock([
@@ -57,11 +92,14 @@ describe('cisa://kev/{cveId} resource', () => {
 
   it('returns a KEV record, the same shape cisa_check_cve_status returns', async () => {
     await loadCatalog();
-    const ctx = createMockContext({ uri: new URL('cisa://kev/CVE-2026-00001') });
+    const ctx = createMockContext(new URL('cisa://kev/CVE-2026-00001'));
     const params = kevParams.parse({ cveId: 'CVE-2026-00001' });
     const result = await kevEntryResource.handler(params, ctx);
     expect(result.inKev).toBe(true);
     expect(result.vendorProject).toBe('Acme Corp');
+    expect(kevEntryResource.output?.parse(result)).toMatchObject({
+      kevFreshness: { stale: false },
+    });
   });
 
   it('normalizes case and whitespace before lookup', async () => {
@@ -72,15 +110,63 @@ describe('cisa://kev/{cveId} resource', () => {
     expect(result.inKev).toBe(true);
   });
 
-  it('throws notFound for a CVE not in the catalog', async () => {
+  it('delivers the absence reason, recovery and stale snapshot context through resources/read', async () => {
     await loadCatalog();
-    const ctx = createMockContext();
-    const params = kevParams.parse({ cveId: 'CVE-2099-00000' });
-    const error = await Promise.resolve(kevEntryResource.handler(params, ctx)).catch(
-      (e: unknown) => e,
-    );
-    expect(error).toBeInstanceOf(McpError);
-    expect((error as McpError).message).toContain('Absence is not a statement about severity');
+    const absent = 'CVE-2099-00000';
+    const expected = {
+      code: JsonRpcErrorCode.NotFound,
+      message: expect.stringContaining('Absence is not a statement about severity'),
+      data: {
+        cveId: absent,
+        reason: 'kev_entry_not_found',
+        retryable: false,
+        recovery: { hint: expect.stringContaining('cisa_check_cve_status') },
+      },
+    };
+    expect(await readKevResource(absent)).toMatchObject({ error: expected });
+    const http = createFetchMock([
+      { match: KEV_FEED_URL, respond: new Response(null, { status: 403 }) },
+    ]);
+    http.install();
+    try {
+      await getKevCatalog().refresh();
+      expect(await readKevResource(absent)).toMatchObject({
+        error: {
+          ...expected,
+          message: expect.stringContaining('This snapshot cannot confirm current absence'),
+          data: { ...expected.data, kevFreshness: { stale: true } },
+        },
+      });
+      expect(http.calls).toHaveLength(1);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('delivers catalog_unavailable and recovery through resources/read on a cold failure', async () => {
+    const http = createFetchMock([
+      { match: KEV_FEED_URL, respond: new Response(null, { status: 403 }) },
+    ]);
+    http.install();
+    try {
+      expect(await readKevResource('CVE-2026-00001')).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: {
+            reason: 'catalog_unavailable',
+            retryable: true,
+            recovery: { hint: expect.stringContaining('cisa_list_reference') },
+          },
+        },
+      });
+      expect(http.calls).toHaveLength(1);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('rejects an invalid CVE identifier at the parameter boundary', () => {
+    expect(kevParams.safeParse({ cveId: 'bad-id' }).success).toBe(false);
   });
 
   it('list() returns an empty array before any snapshot has loaded', () => {

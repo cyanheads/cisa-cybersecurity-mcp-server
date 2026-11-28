@@ -176,6 +176,7 @@ export interface AdvisoryAcknowledgment {
 export interface NormalizedAdvisory {
   acknowledgments: AdvisoryAcknowledgment[];
   advisory: AdvisoryHeader;
+  notes?: AdvisoryNote[];
   products: AdvisoryProducts;
   references: AdvisoryReference[];
   revisionHistory: AdvisoryRevision[];
@@ -269,6 +270,8 @@ export interface AdvisoryFilterCount {
 
 /** One page of advisory search results. */
 export interface AdvisorySearchPage {
+  /** Rejected documents in the same read snapshot as an empty search. */
+  failedDocumentCount?: number;
   items: AdvisorySearchResult[];
   total: number;
 }

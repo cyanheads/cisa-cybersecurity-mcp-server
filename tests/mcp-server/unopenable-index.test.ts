@@ -293,89 +293,124 @@ describe('classifyStoreOpenFailure', () => {
   });
 });
 
-it('real SQLite contention reports path-free retryable errors on every ICS read and recovers after release', async () => {
-  const base = mkdtempSync(join(tmpdir(), 'busy-index-'));
-  const path = join(base, 'csaf.sqlite3');
-  const seed = new CsafMirrorService({ mirrorPath: path, timeoutMs: 5000 });
-  const http = createFetchMock([
-    {
-      match: CSAF_ARCHIVE_URL,
-      respond: () =>
-        buildTarGzResponse([
-          {
-            name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-260-07.json',
-            data: JSON.stringify(FULL_ADVISORY),
+it.each([
+  { label: 'a seeded store reads during a concurrent write', needsWrite: false },
+  { label: 'a store that needs to seed its lease reports busy and recovers', needsWrite: true },
+])(
+  '$label',
+  async ({ needsWrite }) => {
+    const base = mkdtempSync(join(tmpdir(), 'busy-index-'));
+    const path = join(base, 'csaf.sqlite3');
+    const seed = new CsafMirrorService({ mirrorPath: path, timeoutMs: 5000 });
+    const http = createFetchMock([
+      {
+        match: CSAF_ARCHIVE_URL,
+        respond: () =>
+          buildTarGzResponse([
+            {
+              name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-260-07.json',
+              data: JSON.stringify(FULL_ADVISORY),
+            },
+          ]),
+      },
+    ]);
+    http.install();
+    try {
+      await seed.autoInit();
+    } finally {
+      http.restore();
+      await seed.close();
+    }
+    const holder = spawn(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `import Database from 'better-sqlite3';
+        const db = new Database(process.argv[1]);
+        if (process.argv[2] === 'missing-lease') db.exec('DELETE FROM mirror_sync_lease WHERE id = 1');
+        db.exec('BEGIN IMMEDIATE');
+        process.stdout.write('locked');
+        process.stdin.once('end', () => { db.exec('ROLLBACK'); db.close(); });
+        process.stdin.resume();`,
+        path,
+        needsWrite ? 'missing-lease' : 'seeded',
+      ],
+      { stdio: ['pipe', 'pipe', 'pipe'] },
+    );
+    const exited = once(holder, 'exit');
+    await once(holder.stdout, 'data');
+    const mirror = initCsafMirror({ mirrorPath: path, timeoutMs: 5000 });
+    initKevCatalog({ refreshCron: 'off', timeoutMs: 5000 });
+    try {
+      if (!needsWrite) {
+        const search = await runToolContract(searchIcsAdvisoriesTool, {});
+        expect(search.structuredContent).toMatchObject({
+          results: [expect.objectContaining({ advisoryId: 'ICSA-26-260-07' })],
+        });
+        expect(contentText(search)).toContain('ICSA-26-260-07');
+        const lookup = await runToolContract(getAdvisoryTool, { advisoryId: 'ICSA-26-260-07' });
+        expect(lookup.structuredContent).toMatchObject({
+          advisory: { advisoryId: 'ICSA-26-260-07' },
+        });
+        expect(contentText(lookup)).toContain('ICSA-26-260-07');
+        expect(
+          await icsAdvisoryResource.handler(
+            advisoryParams.parse({ advisoryId: 'ICSA-26-260-07' }),
+            createMockContext({ errors: icsAdvisoryResource.errors }),
+          ),
+        ).toMatchObject({ advisory: { advisoryId: 'ICSA-26-260-07' } });
+        expect(await mirror.availability()).toEqual({ status: 'ready' });
+        return;
+      }
+
+      for (const result of [
+        await runToolContract(searchIcsAdvisoriesTool, {}),
+        await runToolContract(getAdvisoryTool, { advisoryId: 'ICSA-26-260-07' }),
+      ]) {
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ServiceUnavailable,
+            data: { reason: 'mirror_busy', retryable: true },
           },
-        ]),
-    },
-  ]);
-  http.install();
-  try {
-    await seed.autoInit();
-  } finally {
-    http.restore();
-    await seed.close();
-  }
-  const holder = spawn(
-    process.execPath,
-    [
-      '--input-type=module',
-      '-e',
-      `import Database from 'better-sqlite3'; const db = new Database(process.argv[1]); db.exec('BEGIN IMMEDIATE'); process.stdout.write('locked'); process.stdin.once('end', () => { db.exec('ROLLBACK'); db.close(); }); process.stdin.resume();`,
-      path,
-    ],
-    { stdio: ['pipe', 'pipe', 'pipe'] },
-  );
-  const exited = once(holder, 'exit');
-  await once(holder.stdout, 'data');
-  const mirror = initCsafMirror({ mirrorPath: path, timeoutMs: 5000 });
-  initKevCatalog({ refreshCron: 'off', timeoutMs: 5000 });
-  try {
-    for (const result of [
-      await runToolContract(searchIcsAdvisoriesTool, {}),
-      await runToolContract(getAdvisoryTool, { advisoryId: 'ICSA-26-260-07' }),
-    ]) {
-      expect(result.isError).toBe(true);
-      expect(result.structuredContent).toMatchObject({
-        error: {
-          code: JsonRpcErrorCode.ServiceUnavailable,
-          data: { reason: 'mirror_busy', retryable: true },
+        });
+        expect(contentText(result)).toMatch(/retry.*shortly/i);
+        expect(contentText(result)).not.toContain(base);
+        expect(JSON.stringify(result.structuredContent)).not.toContain(base);
+      }
+      await expect(
+        icsAdvisoryResource.handler(
+          advisoryParams.parse({ advisoryId: 'ICSA-26-260-07' }),
+          createMockContext({ errors: icsAdvisoryResource.errors }),
+        ),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: {
+          reason: 'mirror_busy',
+          retryable: true,
+          recovery: { hint: expect.stringMatching(/shortly/) },
         },
       });
-      expect(contentText(result)).toMatch(/retry.*shortly/i);
-      expect(contentText(result)).not.toContain(base);
-      expect(JSON.stringify(result.structuredContent)).not.toContain(base);
-    }
-    await expect(
-      icsAdvisoryResource.handler(
-        advisoryParams.parse({ advisoryId: 'ICSA-26-260-07' }),
-        createMockContext({ errors: icsAdvisoryResource.errors }),
-      ),
-    ).rejects.toMatchObject({
-      code: JsonRpcErrorCode.ServiceUnavailable,
-      data: {
-        reason: 'mirror_busy',
-        retryable: true,
-        recovery: { hint: expect.stringMatching(/shortly/) },
-      },
-    });
-    expect(await icsAdvisoryResource.list?.(listExtra)).toEqual({ resources: [] });
-    expect(await icsAdvisoryResource.complete?.advisoryId?.('ICSA')).toEqual([]);
-    expect(await mirror.state()).toMatchObject({ syncStatus: 'busy', ready: false });
-    holder.stdin.end();
-    await exited;
-    expect(await mirror.availability()).toEqual({ status: 'ready' });
-    const result = await runToolContract(getAdvisoryTool, { advisoryId: 'ICSA-26-260-07' });
-    expect(result.isError).not.toBe(true);
-    expect(contentText(result)).toContain('ICSA-26-260-07');
-  } finally {
-    if (holder.exitCode === null) {
+      expect(await icsAdvisoryResource.list?.(listExtra)).toEqual({ resources: [] });
+      expect(await icsAdvisoryResource.complete?.advisoryId?.('ICSA')).toEqual([]);
+      expect(await mirror.state()).toMatchObject({ syncStatus: 'busy', ready: false });
       holder.stdin.end();
       await exited;
+      expect(await mirror.availability()).toEqual({ status: 'ready' });
+      const result = await runToolContract(getAdvisoryTool, { advisoryId: 'ICSA-26-260-07' });
+      expect(result.isError).not.toBe(true);
+      expect(contentText(result)).toContain('ICSA-26-260-07');
+    } finally {
+      if (holder.exitCode === null) {
+        holder.stdin.end();
+        await exited;
+      }
+      await mirror.close();
+      resetCsafMirror();
+      resetKevCatalog();
+      rmSync(base, { recursive: true, force: true });
     }
-    await mirror.close();
-    resetCsafMirror();
-    resetKevCatalog();
-    rmSync(base, { recursive: true, force: true });
-  }
-}, 60000);
+  },
+  60000,
+);

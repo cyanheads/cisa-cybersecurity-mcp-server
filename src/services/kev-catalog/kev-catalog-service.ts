@@ -26,7 +26,14 @@ import { logger, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { assertSearchTextLength } from '@/services/search-text.js';
 import { assertNotHtml, fetchUpstream, readUpstreamText } from '@/services/upstream-http.js';
 import { daysBetween, type RawKevRecord, toKevRecord } from './parse.js';
-import type { KevCatalogState, KevDirective, KevRecord, KevSnapshot } from './types.js';
+import type {
+  KevCatalogState,
+  KevCatalogView,
+  KevDirective,
+  KevFreshness,
+  KevRecord,
+  KevSnapshot,
+} from './types.js';
 
 /** The published KEV JSON feed. */
 export const KEV_FEED_URL =
@@ -199,8 +206,15 @@ function matchesTokens(haystack: string, tokens: string[]): boolean {
 }
 
 export class KevCatalogService {
-  private inFlight: Promise<KevSnapshot> | undefined;
+  private inFlight:
+    | { controller: AbortController; promise: Promise<KevCatalogView>; waiters: number }
+    | undefined;
   private lastCheckedAt: string | undefined;
+  private kevFreshness: KevFreshness = {
+    lastAttemptedAt: null,
+    lastVerifiedAt: null,
+    stale: false,
+  };
   private readonly now: () => Date;
   private readonly options: KevCatalogOptions;
   private current: KevSnapshot | undefined;
@@ -221,14 +235,21 @@ export class KevCatalogService {
    * no snapshot is held and the load fails.
    */
   async snapshot(ctx: Context): Promise<KevSnapshot> {
-    if (this.current) return this.current;
-    this.inFlight ??= this.load(ctx).finally(() => {
-      this.inFlight = undefined;
-    });
+    return (await this.view(ctx)).snapshot;
+  }
+
+  /** Load on demand and capture the snapshot with its freshness for this request. */
+  async view(ctx: Context): Promise<KevCatalogView> {
+    ctx.signal?.throwIfAborted();
+    const held = this.currentView();
+    if (held) return held;
     try {
-      return await this.inFlight;
+      const view = await this.loadOnce(ctx);
+      ctx.signal?.throwIfAborted();
+      return view;
     } catch (error) {
-      if (this.current) return this.current;
+      ctx.signal?.throwIfAborted();
+      if (error instanceof Error && error.name === 'AbortError') throw error;
       throw serviceUnavailable(
         'The KEV catalog snapshot is not loaded and the fetch from cisa.gov failed.',
         { reason: 'catalog_unavailable', retryable: true },
@@ -237,12 +258,19 @@ export class KevCatalogService {
     }
   }
 
+  /** Capture the held snapshot with its freshness without making an upstream request. */
+  currentView(): KevCatalogView | undefined {
+    if (!this.current) return undefined;
+    return { snapshot: this.current, kevFreshness: this.kevFreshness };
+  }
+
   /** In-process state for `cisa_list_reference` topic `sources`. Never touches the network. */
   state(): KevCatalogState {
     return {
       catalogVersion: this.current?.catalogVersion ?? null,
       dateReleased: this.current?.dateReleased ?? null,
       count: this.current?.count ?? null,
+      kevFreshness: this.kevFreshness,
       lastCheckedAt: this.lastCheckedAt ?? null,
       lastModified: this.current?.lastModified ?? null,
       refreshCron: this.options.refreshCron,
@@ -273,8 +301,9 @@ export class KevCatalogService {
     sortBy: 'dueDate' | 'dateAdded',
     order: 'asc' | 'desc',
     ctx: Context,
+    held?: KevSnapshot,
   ): Promise<KevRecord[]> {
-    const snapshot = await this.snapshot(ctx);
+    const snapshot = held ?? (await this.snapshot(ctx));
     const source = sortBy === 'dueDate' ? snapshot.byDueDate : snapshot.byDateAdded;
     const predicates = this.predicates(filters, this.asOf());
 
@@ -288,8 +317,12 @@ export class KevCatalogService {
    * entries dropping it would restore. Backs the zero-hit notice, which asks for
    * it only after a search came back empty.
    */
-  async filterCounts(filters: KevSearchFilters, ctx: Context): Promise<KevFilterCount[]> {
-    const snapshot = await this.snapshot(ctx);
+  async filterCounts(
+    filters: KevSearchFilters,
+    ctx: Context,
+    held?: KevSnapshot,
+  ): Promise<KevFilterCount[]> {
+    const snapshot = held ?? (await this.snapshot(ctx));
     const scored = this.predicates(filters, this.asOf()).map(([filter, test]) => ({
       filter,
       test,
@@ -330,20 +363,49 @@ export class KevCatalogService {
   }
 
   /**
-   * Conditionally refresh the snapshot. A 304 leaves the snapshot in place and
-   * only advances `lastCheckedAt`; a failure with a snapshot in hand logs a
-   * warning and keeps serving.
+   * Conditionally refresh and verify the snapshot. Failure keeps a held snapshot
+   * and marks it stale. Caller cancellation leaves the recorded outcome intact.
    */
   async refresh(ctx?: Context): Promise<void> {
     try {
-      await this.load(ctx);
+      ctx?.signal?.throwIfAborted();
+      await this.loadOnce(ctx);
+      ctx?.signal?.throwIfAborted();
     } catch (error) {
+      ctx?.signal?.throwIfAborted();
+      if (error instanceof Error && error.name === 'AbortError') throw error;
       if (!this.current) throw error;
       logger.warning(
         `KEV catalog refresh failed; serving the snapshot from ${this.current.fetchedAt}: ${
           error instanceof Error ? error.message : String(error)
         }`,
       );
+    }
+  }
+
+  private async loadOnce(ctx?: Context): Promise<KevCatalogView> {
+    const signal = ctx?.signal;
+    signal?.throwIfAborted();
+    if (!this.inFlight || this.inFlight.controller.signal.aborted) {
+      const controller = new AbortController();
+      const promise = this.load(controller.signal, ctx).finally(() => {
+        if (this.inFlight?.controller === controller) this.inFlight = undefined;
+      });
+      this.inFlight = { controller, promise, waiters: 0 };
+    }
+
+    const load = this.inFlight;
+    load.waiters += 1;
+    const cancelled = Promise.withResolvers<never>();
+    const onAbort = () => cancelled.reject(signal?.reason);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      return await (signal ? Promise.race([load.promise, cancelled.promise]) : load.promise);
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+      load.waiters -= 1;
+      // A caller can leave immediately. Only release the shared fetch after its last waiter leaves.
+      if (this.inFlight === load && load.waiters === 0) load.controller.abort();
     }
   }
 
@@ -432,50 +494,73 @@ export class KevCatalogService {
    * boundary, because a body that arrives truncated or as an HTML error page is
    * exactly as transient as the connection failure that would precede it.
    */
-  private async load(ctx?: Context): Promise<KevSnapshot> {
+  private async load(signal: AbortSignal, ctx?: Context): Promise<KevCatalogView> {
+    const lastAttemptedAt = new Date().toISOString();
     const headers: Record<string, string> = {};
     if (this.current?.lastModified) headers['if-modified-since'] = this.current.lastModified;
+    let checkedAt: string | undefined;
 
-    const loaded = await withRetry(
-      async () => {
-        const response = await fetchUpstream(KEV_FEED_URL, {
-          service: 'CISA KEV',
-          timeoutMs: this.options.timeoutMs,
-          acceptStatuses: [304],
-          headers,
-          ...(ctx?.signal ? { signal: ctx.signal } : {}),
-        });
-        this.lastCheckedAt = new Date().toISOString();
-        if (response.status === 304) return;
+    try {
+      const loaded = await withRetry(
+        async () => {
+          const response = await fetchUpstream(KEV_FEED_URL, {
+            service: 'CISA KEV',
+            timeoutMs: this.options.timeoutMs,
+            acceptStatuses: [304],
+            headers,
+            signal,
+          });
+          checkedAt = new Date().toISOString();
+          if (response.status === 304) return;
 
-        const body = await readUpstreamText(response, {
-          maxBytes: FEED_MAX_BYTES,
-          service: 'CISA KEV',
-          url: KEV_FEED_URL,
-        });
-        assertNotHtml(body, response.headers.get('content-type'), 'json', KEV_FEED_URL);
-        return buildSnapshot(body, response.headers.get('last-modified'));
-      },
-      {
-        operation: 'KevCatalogService.load',
-        baseDelayMs: 1000,
-        ...(ctx ? { context: ctx, signal: ctx.signal } : {}),
-      },
-    );
-
-    if (loaded) {
-      this.current = loaded;
-      logger.info(
-        `KEV catalog loaded: ${loaded.count} entries, catalogVersion ${loaded.catalogVersion}.`,
+          const body = await readUpstreamText(response, {
+            maxBytes: FEED_MAX_BYTES,
+            service: 'CISA KEV',
+            url: KEV_FEED_URL,
+          });
+          assertNotHtml(body, response.headers.get('content-type'), 'json', KEV_FEED_URL);
+          return buildSnapshot(body, response.headers.get('last-modified'));
+        },
+        {
+          operation: 'KevCatalogService.load',
+          baseDelayMs: 1000,
+          ...(ctx ? { context: ctx } : {}),
+          signal,
+        },
       );
+      signal.throwIfAborted();
+
+      const snapshot = loaded ?? this.current;
+      if (!snapshot || (!loaded && !headers['if-modified-since'])) {
+        throw serviceUnavailable('KEV feed answered 304 without a conditional snapshot check.', {
+          reason: 'catalog_unavailable',
+          retryable: true,
+        });
+      }
+      this.current = snapshot;
+      this.lastCheckedAt = checkedAt;
+      this.kevFreshness = {
+        lastAttemptedAt,
+        lastVerifiedAt: loaded?.fetchedAt ?? new Date().toISOString(),
+        stale: false,
+      };
+      if (loaded) {
+        logger.info(
+          `KEV catalog loaded: ${loaded.count} entries, catalogVersion ${loaded.catalogVersion}.`,
+        );
+      }
+      return { snapshot, kevFreshness: this.kevFreshness };
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof Error && error.name === 'AbortError') throw error;
+      this.lastCheckedAt = checkedAt ?? this.lastCheckedAt;
+      this.kevFreshness = {
+        lastAttemptedAt,
+        lastVerifiedAt: this.kevFreshness.lastVerifiedAt,
+        stale: this.current !== undefined,
+      };
+      throw error;
     }
-    if (!this.current) {
-      throw serviceUnavailable('KEV feed answered 304 with no snapshot held.', {
-        reason: 'catalog_unavailable',
-        retryable: true,
-      });
-    }
-    return this.current;
   }
 }
 

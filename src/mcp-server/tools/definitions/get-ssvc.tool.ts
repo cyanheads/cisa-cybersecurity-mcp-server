@@ -21,6 +21,7 @@ import {
   READ_INPUT_HARD_CEILING,
   READ_INPUT_LIMITS,
 } from '@/mcp-server/read-limits.js';
+import { KevFreshnessSchema, renderKevFreshness } from '@/mcp-server/schemas/kev-freshness.js';
 import { CVE_ID_REGEX, CveIdInputSchema, ISO_DATE_REGEX } from '@/mcp-server/schemas/kev-record.js';
 import { BOD_2604_BASIS, BOD_2604_CAVEAT, resolveBod2604Timeline } from '@/reference/bod-2604.js';
 import { getKevCatalog } from '@/services/kev-catalog/kev-catalog-service.js';
@@ -222,6 +223,7 @@ export const getSsvcTool = tool('cisa_get_ssvc', {
   }),
 
   enrichment: {
+    kevFreshness: KevFreshnessSchema,
     echo: z
       .object({
         assetExposure: z.string().describe('The asset exposure the server applied.'),
@@ -235,6 +237,7 @@ export const getSsvcTool = tool('cisa_get_ssvc', {
   },
 
   enrichmentTrailer: {
+    kevFreshness: { render: renderKevFreshness },
     echo: {
       render: (echo) =>
         `**Request:** ${echo.requested} CVE(s), assetExposure ${echo.assetExposure}`,
@@ -270,7 +273,7 @@ export const getSsvcTool = tool('cisa_get_ssvc', {
         `Requested ${input.cveIds.length} CVE IDs; processed ${count}. Send unprocessedIds in a follow-up call.`,
       );
     const catalog = getKevCatalog();
-    const snapshot = await catalog.snapshot(ctx);
+    const { snapshot, kevFreshness } = await catalog.view(ctx);
     const records = await getVulnrichment().fetchMany(cveIds, ctx);
 
     if (records.length > 0 && records.every((record) => record.outcome === 'fetch_failed')) {
@@ -375,7 +378,10 @@ export const getSsvcTool = tool('cisa_get_ssvc', {
     const failedCount = results.filter((result) => result.outcome === 'fetch_failed').length;
     ctx.log.info('Resolved SSVC decision points', { requested: cveIds.length, found: foundCount });
 
-    ctx.enrich({ echo: { assetExposure: input.assetExposure, requested: input.cveIds.length } });
+    ctx.enrich({
+      kevFreshness,
+      echo: { assetExposure: input.assetExposure, requested: input.cveIds.length },
+    });
 
     if (failedCount > 0)
       notices.push(

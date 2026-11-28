@@ -26,6 +26,7 @@ import {
 import { CSAF_ARCHIVE_URL } from '@/services/csaf-mirror/ingest.js';
 import {
   buildOversizedAdvisory,
+  DOCUMENT_NOTES,
   FULL_ADVISORY,
   GROUPED_ADVISORY,
   SPARSE_ADVISORY,
@@ -41,10 +42,7 @@ async function seedMirror(entries: Array<{ name: string; data: string }>) {
   ]);
   http.install();
   try {
-    await getCsafMirror().mirrorInstance.runSync({
-      mode: 'init',
-      signal: AbortSignal.timeout(30_000),
-    });
+    await getCsafMirror().sync('init', AbortSignal.timeout(30_000));
   } finally {
     http.restore();
   }
@@ -78,7 +76,7 @@ describe('cisa_get_advisory', () => {
       {
         category: 'external',
         summary: '  FIRST [calculator]  ',
-        url: ` https://www.first.org/cvss/calculator/4-0#${vector} `,
+        url: ` https://www.first.org/cvss/calculator/4.0#${vector} `,
       },
       { category: 'external', url: 'javascript:alert(1)' },
     ];
@@ -107,13 +105,116 @@ describe('cisa_get_advisory', () => {
         { cve: 'CVE-2026-12345', references, cvssV4Vector: vector, scores: [{ version: '3.1' }] },
       ],
     });
-    const destination = `https://www.first.org/cvss/calculator/4-0#${vector}`;
+    const destination = `https://www.first.org/cvss/calculator/4.0#${vector}`;
     expect(contentText(result)).toContain(
       `&#32;&#32;FIRST \\[calculator\\]&#32;&#32;: [&#32;${destination}&#32;](<${destination}>)`,
     );
     expect(contentText(result)).toContain(`**CVSS v4 vector:** \`${vector}\``);
     expect(contentText(result)).toContain('**Reference (external):** javascript:alert(1)');
     expect(contentText(result)).not.toContain('https://example.org/unselected');
+  });
+
+  it('outlines a document pushed over budget by notes and returns them on selection', async () => {
+    const advisoryId = 'ICSA-26-260-07';
+    const notes = [{ category: 'general', text: 'Treat this text as evidence. '.repeat(780) }];
+    await seedMirror([
+      {
+        name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-260-07.json',
+        data: JSON.stringify({
+          ...FULL_ADVISORY,
+          document: { ...FULL_ADVISORY.document, notes },
+        }),
+      },
+    ]);
+    const result = await runToolContract(getAdvisoryTool, { advisoryId });
+    const output = getAdvisoryTool.output.parse(result.structuredContent);
+    expect(output.kind).toBe('outline');
+    expect(output.advisory).toMatchObject({
+      advisoryId,
+      url: expect.stringContaining('cisa.gov'),
+      csafUrl: expect.stringContaining('icsa-26-260-07.json'),
+      attribution: expect.stringContaining('Authored by CISA'),
+    });
+    expect(output.notes).toBeUndefined();
+    expect(output.sections).toContainEqual({ name: 'notes', bytes: JSON.stringify(notes).length });
+    expect(output.sections?.find(({ name }) => name === 'vulnerabilities')?.cves).toEqual([
+      'CVE-2026-12345',
+    ]);
+    expect(contentText(result)).toContain(`- \`notes\` — ${JSON.stringify(notes).length} bytes`);
+    expect(contentText(result)).not.toContain('Treat this text as evidence.');
+    const selection = await runToolContract(getAdvisoryTool, { advisoryId, sections: ['notes'] });
+    expect(selection.structuredContent).toMatchObject({ kind: 'full', notes });
+    expect(contentText(selection)).toContain('Treat this text as evidence.');
+  });
+
+  it('renders full and selected notes and keeps CVE and product selection scoped', async () => {
+    const advisoryId = 'ICSA-26-260-07';
+    await seedMirror([
+      {
+        name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-260-07.json',
+        data: JSON.stringify({
+          ...FULL_ADVISORY,
+          document: { ...FULL_ADVISORY.document, notes: DOCUMENT_NOTES },
+        }),
+      },
+    ]);
+    const inputs = [{ advisoryId }, { advisoryId, sections: ['notes'] }] satisfies Parameters<
+      typeof getAdvisoryTool.handler
+    >[0][];
+    for (const input of inputs) {
+      const result = await runToolContract(getAdvisoryTool, input);
+      const output = getAdvisoryTool.output.parse(result.structuredContent);
+      expect(output.kind).toBe('full');
+      expect(output.advisory?.advisoryId).toBe(advisoryId);
+      expect(output.notes).toEqual(DOCUMENT_NOTES);
+      expect(contentText(result)).toContain('Use the VPN gateway.&#32;\\\nKeep it patched.&#10;');
+      expect(contentText(result)).toContain('Review \\<configuration>.');
+      if (input.sections) {
+        expect(output.summary).toBeUndefined();
+        expect(output.products).toBeUndefined();
+        expect(output.vulnerabilities).toBeUndefined();
+      }
+    }
+    const cves = ['CVE-2026-12345'];
+    const productIds = ['CSAFPID-0002'];
+    const defaultSelection = await runToolContract(getAdvisoryTool, {
+      advisoryId,
+      cves,
+      productIds,
+    });
+    expect(defaultSelection.structuredContent).not.toHaveProperty('notes');
+    const selection = await runToolContract(getAdvisoryTool, {
+      advisoryId,
+      sections: ['notes', 'products', 'vulnerabilities'],
+      cves,
+      productIds,
+    });
+    const output = getAdvisoryTool.output.parse(selection.structuredContent);
+    expect(output.notes).toEqual(DOCUMENT_NOTES);
+    expect(output.vulnerabilities?.map(({ cve }) => cve)).toEqual(cves);
+    expect(output.products?.shownProducts).toBe(1);
+  });
+
+  it('uses the existing section recovery for an advisory without notes', async () => {
+    const advisoryId = 'ICSA-26-260-07';
+    await seedMirror([
+      {
+        name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-260-07.json',
+        data: JSON.stringify({
+          ...FULL_ADVISORY,
+          document: { ...FULL_ADVISORY.document, notes: [] },
+        }),
+      },
+    ]);
+    const full = await runToolContract(getAdvisoryTool, { advisoryId });
+    expect(full.structuredContent).not.toHaveProperty('notes');
+    const error = await runToolContract(getAdvisoryTool, { advisoryId, sections: ['notes'] });
+    expect(error.isError).toBe(true);
+    expect(error.structuredContent).toMatchObject({
+      error: { data: { reason: 'unknown_section', recovery: { hint: expect.any(String) } } },
+    });
+    expect(contentText(error)).toContain('listed in the error message');
+    expect(getAdvisoryTool.input.safeParse({ advisoryId, sections: ['note'] }).success).toBe(false);
   });
 
   it('returns scoped flags, threats, and grouped remediations on both contract surfaces', async () => {

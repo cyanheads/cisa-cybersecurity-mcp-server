@@ -85,7 +85,7 @@ const ServerConfigSchema = z.object({
     .stringbool()
     .default(true)
     .describe(
-      'Seed the advisory mirror in the background when it has never synced, and re-ingest it when an older ingest-content version built it.',
+      'Build the advisory index in the background when it is new, its archive seed is incomplete, or its ingest-content version is stale.',
     ),
   csafRefreshCron: refreshCron('17 */6 * * *').describe(
     'Cron for the advisory index refresh, on every transport, also run once at startup; "off" disables both.',

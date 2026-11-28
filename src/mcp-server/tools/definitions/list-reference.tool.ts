@@ -10,6 +10,7 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
+import { KevFreshnessSchema, renderKevFreshness } from '@/mcp-server/schemas/kev-freshness.js';
 import {
   BOD_2604_DEFINITIONS,
   BOD_2604_SUPERSEDES,
@@ -112,6 +113,7 @@ export const listReferenceTool = tool('cisa_list_reference', {
       .object({
         kev: z
           .object({
+            kevFreshness: KevFreshnessSchema,
             catalogVersion: z
               .string()
               .nullable()
@@ -148,20 +150,22 @@ export const listReferenceTool = tool('cisa_list_reference', {
           .object({
             ready: z
               .boolean()
-              .describe('True once a full sync has ever completed; stays true during a refresh.'),
+              .describe(
+                'True when an initial seed has made advisory rows readable, including a partial seed with usable rows.',
+              ),
             documentCount: z
               .number()
               .int()
               .nullable()
               .describe(
-                'Advisories currently held in the index, including partial updates; null before the first sync completes or when the store cannot be read.',
+                'Advisories currently readable in the index, including rows from a partial seed or refresh. Null when no readable baseline exists.',
               ),
             failedDocumentCount: z
               .number()
               .int()
               .nullable()
               .describe(
-                'Changed documents that failed in the last manifest application; zero after a successful sync, null when the store cannot be read.',
+                'Documents that failed in the last archive seed or incremental refresh. Zero after a successful sync, null when the store cannot be read.',
               ),
             lastSuccessfulCheckpoint: z
               .string()
@@ -176,7 +180,7 @@ export const listReferenceTool = tool('cisa_list_reference', {
             syncStatus: z
               .string()
               .describe(
-                'Lifecycle state: pending, in_progress, complete, partial, error, busy, or unavailable. A partial refresh keeps applied rows and retries unresolved documents on the next refresh.',
+                'Lifecycle state: pending, in_progress, complete, partial, error, busy, or unavailable. A partial seed or refresh retains applied rows and retries on the next eligible sync.',
               ),
             lastCompletedAt: z
               .string()
@@ -335,6 +339,7 @@ export const listReferenceTool = tool('cisa_list_reference', {
           kev.lastModified ?? 'unknown'
         }; refresh cron \`${kev.refreshCron}\`.`,
       );
+      lines.push(`  - ${renderKevFreshness(kev.kevFreshness)}`);
       lines.push(
         `- **ICS advisory index** — ready: ${csafMirror.ready ? 'yes' : 'no'}, ${
           csafMirror.documentCount ?? 'no'

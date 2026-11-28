@@ -68,8 +68,14 @@ const REFRESH_CONCURRENCY = 6;
 /** `mirror_meta` key holding the ETag of the last successfully applied manifest. */
 const CHANGES_ETAG_KEY = 'changes_csv_etag';
 
-/** Failed documents from the last attempted manifest application. */
+/** Failed documents in the last archive or manifest processed to its end. */
 const FAILED_DOCUMENTS_KEY = 'failed_document_count';
+
+/** A full archive still needs to be applied. */
+const ARCHIVE_RETRY_KEY = 'archive_retry';
+
+/** A settled partial seed made rows readable, including during a later retry. */
+const PARTIAL_ARCHIVE_READABLE_KEY = 'partial_archive_readable';
 
 /** High-water mark of the last wholly successful application, separate from applied pages. */
 const SUCCESSFUL_CHECKPOINT_KEY = 'last_successful_checkpoint';
@@ -86,9 +92,9 @@ export const VENDOR_ADVISORIES_INGEST_CONTENT_VERSION = 4;
  * table for a document upstream has not revised — an index built at a lower
  * version re-ingests in the background on its next boot.
  *
- * Version 4 adds vulnerability references and vendor advisory search text.
+ * Version 5 preserves document notes and recognizes additional FIRST CVSS v4 calculator paths.
  */
-export const INGEST_CONTENT_VERSION = VENDOR_ADVISORIES_INGEST_CONTENT_VERSION;
+export const INGEST_CONTENT_VERSION = 5;
 
 /** `mirror_meta` key holding the content version of the last completed `init`. */
 const CONTENT_VERSION_KEY = 'ingest_content_version';
@@ -191,15 +197,31 @@ export function readIngestContentVersion(handle: SqliteHandle): number | null {
   return value === undefined ? null : Number(value);
 }
 
-/** Durable completion metadata, including partial refresh failures. */
+/** Number of documents rejected by the last settled archive or manifest. */
+export function readFailedDocumentCount(handle: SqliteHandle): number {
+  return Number(readMeta(handle, FAILED_DOCUMENTS_KEY) ?? 0);
+}
+
+/** Durable completion metadata shared by archive initialization and manifest refresh. */
 export function readIngestCompletion(handle: SqliteHandle): {
+  archiveRetryRequired: boolean;
   failedDocumentCount: number;
   lastSuccessfulCheckpoint: string | null;
+  partialArchiveReadable: boolean;
 } {
   return {
-    failedDocumentCount: Number(readMeta(handle, FAILED_DOCUMENTS_KEY) ?? 0),
+    archiveRetryRequired: readMeta(handle, ARCHIVE_RETRY_KEY) !== undefined,
+    failedDocumentCount: readFailedDocumentCount(handle),
     lastSuccessfulCheckpoint: readMeta(handle, SUCCESSFUL_CHECKPOINT_KEY) ?? null,
+    partialArchiveReadable: readMeta(handle, PARTIAL_ARCHIVE_READABLE_KEY) !== undefined,
   };
+}
+
+/** Preserve the historical completion watermark before a full archive resets its working position. */
+export function preserveSuccessfulCheckpoint(handle: SqliteHandle, checkpoint: string): void {
+  if (readMeta(handle, SUCCESSFUL_CHECKPOINT_KEY) === undefined) {
+    writeMeta(handle, SUCCESSFUL_CHECKPOINT_KEY, checkpoint);
+  }
 }
 
 function recordCompletion(handle: SqliteHandle, checkpoint: string | undefined): void {
@@ -259,6 +281,9 @@ async function* runInit(
   checkpoint: string | undefined,
 ): AsyncGenerator<SyncPage> {
   logger.info('ICS advisory mirror init: streaming the CSAF repository archive.');
+  if (readMeta(handle, ARCHIVE_RETRY_KEY) === undefined) {
+    writeMeta(handle, ARCHIVE_RETRY_KEY, 'required');
+  }
 
   /*
    * The retry covers the connection and response headers; the archive body is
@@ -289,6 +314,7 @@ async function* runInit(
   let maxRevised = checkpoint;
   let batch: IngestRecord[] = [];
   let total = 0;
+  let failedDocuments = 0;
 
   for await (const entry of iterateTarGz(response.body, include)) {
     if (signal.aborted) return;
@@ -301,12 +327,17 @@ async function* runInit(
     try {
       parsed = JSON.parse(new TextDecoder().decode(entry.data));
     } catch {
+      failedDocuments += 1;
       logger.warning(`Skipping unparseable CSAF document ${sourcePath}.`);
       continue;
     }
 
     const record = toIngestRecord(parsed, sourcePath);
-    if (!record) continue;
+    if (!record) {
+      failedDocuments += 1;
+      logger.warning(`Skipping unusable CSAF document ${sourcePath}.`);
+      continue;
+    }
     if (record.revised && (maxRevised === undefined || record.revised > maxRevised)) {
       maxRevised = record.revised;
     }
@@ -320,18 +351,34 @@ async function* runInit(
   }
 
   if (batch.length > 0) yield emitPage(handle, batch, maxRevised);
-  if (signal.aborted) return;
+  signal.throwIfAborted();
+  if (failedDocuments > 0) {
+    /* Reaching the end means every yielded row has been applied. A usable
+     * partial archive can now serve reads, even on the first seed. */
+    handle.transaction(() => {
+      writeMeta(handle, FAILED_DOCUMENTS_KEY, String(failedDocuments));
+      if (total > 0) writeMeta(handle, PARTIAL_ARCHIVE_READABLE_KEY, '1');
+    });
+    throw new Error(
+      `ICS advisory mirror init is partial: ${failedDocuments} document(s) failed. Run mirror:init again to retry the archive.`,
+    );
+  }
   if (total === 0) {
     /* Recording the content version here would mark whatever an existing index
      * holds as current without having re-derived any of it. */
     throw new Error('CSAF repository archive yielded no OT advisory documents.');
   }
 
-  /* The runner applies a page before resuming the generator, so every page is
-   * already written when this line runs. */
-  writeMeta(handle, CONTENT_VERSION_KEY, String(INGEST_CONTENT_VERSION));
-  recordCompletion(handle, maxRevised);
   logger.info(`ICS advisory mirror init: ${total} advisories normalized.`);
+}
+
+/** Publish archive metadata after the runner has committed its terminal state, under the service lease. */
+export function completeArchive(handle: SqliteHandle, checkpoint: string | undefined): void {
+  writeMeta(handle, CONTENT_VERSION_KEY, String(INGEST_CONTENT_VERSION));
+  recordCompletion(handle, checkpoint);
+  handle
+    .prepare(`DELETE FROM ${MIRROR_META_TABLE} WHERE key IN (?, ?)`)
+    .run(ARCHIVE_RETRY_KEY, PARTIAL_ARCHIVE_READABLE_KEY);
 }
 
 /** Diff the manifest and fetch only the documents whose release date moved. */
@@ -343,9 +390,7 @@ async function* runRefresh(
 ): AsyncGenerator<SyncPage> {
   const etag = readMeta(handle, CHANGES_ETAG_KEY);
   /* Upgrade a previously completed index without changing its existing high-water semantics. */
-  if (!readMeta(handle, SUCCESSFUL_CHECKPOINT_KEY) && checkpoint) {
-    writeMeta(handle, SUCCESSFUL_CHECKPOINT_KEY, checkpoint);
-  }
+  if (checkpoint) preserveSuccessfulCheckpoint(handle, checkpoint);
   const fetched = await withRetry(
     async () => {
       const response = await fetchUpstream(CSAF_CHANGES_URL, {

@@ -39,6 +39,15 @@ export async function getMirror(): Promise<CsafMirrorService> {
   });
 }
 
+/** Close SQLite and flush operator output before the command exits. */
+export async function closeMirror(mirror: CsafMirrorService): Promise<void> {
+  try {
+    await mirror.close();
+  } finally {
+    await logger.close();
+  }
+}
+
 /**
  * Pass a sync that ran through; for one the lease skipped — a server or another
  * script is already syncing this index — log it and exit 0: the index is being
@@ -52,6 +61,6 @@ export async function exitIfSkipped(
   logger.warning(
     `ICS advisory mirror ${outcome.mode} not run: another process is already syncing this index. Re-run once it finishes, or check its state with mirror:verify.`,
   );
-  await mirror.close();
+  await closeMirror(mirror);
   process.exit(0);
 }

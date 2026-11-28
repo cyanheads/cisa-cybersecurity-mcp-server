@@ -21,6 +21,7 @@ import {
 import { CSAF_ARCHIVE_URL } from '@/services/csaf-mirror/ingest.js';
 import {
   buildOversizedAdvisory,
+  DOCUMENT_NOTES,
   FULL_ADVISORY,
   GROUPED_ADVISORY,
   sparseAdvisoryAs,
@@ -42,10 +43,7 @@ async function seedMirror(entries: Array<{ name: string; data: string }>) {
   ]);
   http.install();
   try {
-    await getCsafMirror().mirrorInstance.runSync({
-      mode: 'init',
-      signal: AbortSignal.timeout(30_000),
-    });
+    await getCsafMirror().sync('init', AbortSignal.timeout(30_000));
   } finally {
     http.restore();
   }
@@ -102,13 +100,14 @@ describe('cisa://advisory/{advisoryId} resource', () => {
   it('keeps vulnerability references and the vector in the full resource', async () => {
     const vector = 'CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:L/SC:N/SI:N/SA:N';
     const references = [
-      { category: 'external', url: `https://www.first.org/cvss/calculator/4-0#${vector}` },
+      { category: 'external', url: `https://www.first.org/cvss/calculator/v4-0#${vector}` },
     ];
     await seedMirror([
       {
         name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-260-07.json',
         data: JSON.stringify({
           ...FULL_ADVISORY,
+          document: { ...FULL_ADVISORY.document, notes: DOCUMENT_NOTES },
           vulnerabilities: [{ ...FULL_ADVISORY.vulnerabilities[0], references }],
         }),
       },
@@ -120,6 +119,7 @@ describe('cisa://advisory/{advisoryId} resource', () => {
       ),
     );
     expect(output.vulnerabilities).toMatchObject([{ references, cvssV4Vector: vector }]);
+    expect(output.notes).toEqual(DOCUMENT_NOTES);
   });
 
   it('list() returns an empty array before the mirror is ready', async () => {
@@ -277,6 +277,9 @@ describe('cisa://advisory/{advisoryId} resource', () => {
       expect((result as Record<string, unknown>).notice).toBeUndefined();
       expect(result.vulnerabilities).toBeUndefined();
       expect(result.outlineNotice).toContain('cisa_get_advisory');
+      expect(result.outlineNotice).toContain('sections');
+      expect(result.notes).toBeUndefined();
+      expect(result.sections?.some(({ name }) => name === 'notes')).toBe(true);
     });
 
     it('through the declared output schema, each outline section keeps its name and byte size', async () => {

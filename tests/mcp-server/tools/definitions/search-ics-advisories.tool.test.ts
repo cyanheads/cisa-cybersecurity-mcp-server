@@ -78,10 +78,7 @@ async function seedMirror(entries = BASE_ENTRIES) {
   ]);
   http.install();
   try {
-    await getCsafMirror().mirrorInstance.runSync({
-      mode: 'init',
-      signal: AbortSignal.timeout(30_000),
-    });
+    await getCsafMirror().sync('init', AbortSignal.timeout(30_000));
   } finally {
     http.restore();
   }
@@ -118,6 +115,50 @@ type Structured = {
 describe('cisa_search_ics_advisories', () => {
   let dir: string;
 
+  it('accepts generated and padded integer cursors for the same page', async () => {
+    await seedMirror();
+    const first = await runToolContract(searchIcsAdvisoriesTool, { limit: 1 });
+    const { cursor } = z.object({ cursor: z.string() }).parse(first.structuredContent);
+    const generated = await runToolContract(searchIcsAdvisoriesTool, { cursor, limit: 1 });
+    const padded = await runToolContract(searchIcsAdvisoriesTool, {
+      cursor: Buffer.from('{"offset":1,"limit":1}').toString('base64'),
+      limit: 1,
+    });
+    expect(generated.structuredContent).toMatchObject({
+      results: [{ advisoryId: 'ICSA-25-100-02' }],
+      hasMore: true,
+    });
+    expect(contentText(generated)).toContain('ICSA-25-100-02');
+    expect(padded.structuredContent).toEqual(generated.structuredContent);
+    expect(contentText(padded)).toBe(contentText(generated));
+  });
+
+  it.each([
+    { offset: 1.5, limit: 1 },
+    { offset: 1, limit: 1.5 },
+    { offset: Number.MAX_SAFE_INTEGER + 1, limit: 1 },
+    { offset: 1, limit: Number.MAX_SAFE_INTEGER + 1 },
+  ])('rejects an unsafe cursor state with offset $offset and limit $limit', async (state) => {
+    await seedMirror();
+    const cursor = Buffer.from(JSON.stringify(state)).toString('base64');
+    const result = await runToolContract(searchIcsAdvisoriesTool, { cursor, limit: 1 });
+    const recovery =
+      'Omit cursor to start from the first page, or pass the next-page cursor from the previous response unchanged.';
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.InvalidParams,
+        data: {
+          cursor: cursor.length > 50 ? `${cursor.slice(0, 50)}...` : cursor,
+          reason: 'invalid_cursor',
+          recovery: { hint: recovery },
+        },
+      },
+    });
+    expect(contentText(result)).toContain(
+      'Recovery: Omit `cursor` to start from the first page, or pass the next-page `cursor` from the previous response unchanged.',
+    );
+  });
   it.each([
     ['vendor', 'aCmE iNdUsTrIeS'],
     ['product', 'wIdGeT cOnTrOlLeR'],
@@ -1065,6 +1106,93 @@ UPDATE mirror_meta SET value = '3' WHERE key = 'ingest_content_version';
           'ICSA-26-260-07',
           'ICSA-26-001-01',
         ]);
+      });
+
+      it('discloses a partial zero-hit result when a writer repairs the index before formatting', async () => {
+        const service = getCsafMirror();
+        const handle = await service.mirrorInstance.raw();
+        const update = handle.prepare(
+          "INSERT OR REPLACE INTO mirror_meta (key, value) VALUES ('failed_document_count', ?)",
+        );
+        update.run('2');
+        const search = service.search.bind(service);
+        const query = vi.spyOn(service, 'search').mockImplementationOnce(async (...args) => {
+          const page = await search(...args);
+          update.run('0');
+          return page;
+        });
+        try {
+          const result = await runToolContract(searchIcsAdvisoriesTool, { cve: 'CVE-2099-99999' });
+          expect(result.structuredContent).toMatchObject({
+            totalCount: 0,
+            notice: expect.stringContaining('2 documents failed'),
+          });
+          expect(contentText(result)).toContain('partial coverage');
+          expect((await service.state()).failedDocumentCount).toBe(0);
+        } finally {
+          query.mockRestore();
+        }
+      });
+
+      it('qualifies zero hits in a partial index alongside stale KEV freshness', async () => {
+        const mirror = getCsafMirror().mirrorInstance;
+        (await mirror.raw())
+          .prepare(
+            "INSERT OR REPLACE INTO mirror_meta (key, value) VALUES ('failed_document_count', '1')",
+          )
+          .run();
+        const http = createFetchMock([
+          { match: KEV_FEED_URL, respond: new Response(null, { status: 403 }) },
+        ]);
+        http.install();
+        try {
+          await getKevCatalog().refresh();
+        } finally {
+          http.restore();
+        }
+
+        const result = await runToolContract(searchIcsAdvisoriesTool, {
+          cve: 'CVE-2099-99999',
+          inKev: true,
+        });
+        expect(result.structuredContent).toMatchObject({
+          totalCount: 0,
+          results: [],
+          notice: expect.stringContaining('partial coverage'),
+          kevFreshness: { stale: true },
+        });
+        expect(contentText(result)).toContain('partial coverage');
+        expect(contentText(result)).toContain('KEV freshness');
+        expect(contentText(result)).not.toContain('No ICS advisory covers that CVE');
+
+        const capped = await runToolContract(searchIcsAdvisoriesTool, { inKev: true, limit: 1 });
+        expect(capped.structuredContent).toMatchObject({
+          totalCount: 2,
+          cursor: expect.any(String),
+          kevFreshness: { stale: true },
+        });
+        expect(contentText(capped)).toContain('Follow the cursor');
+        expect(contentText(capped)).toContain('KEV freshness');
+        const pastEnd = await runToolContract(searchIcsAdvisoriesTool, {
+          inKev: true,
+          cursor: encodeCursor({ offset: 10, limit: 1 }),
+          limit: 1,
+        });
+        expect(pastEnd.structuredContent).toMatchObject({
+          totalCount: 2,
+          results: [],
+          hasMore: false,
+          kevFreshness: { stale: true },
+        });
+        expect(contentText(pastEnd)).not.toContain('partial coverage');
+
+        const optional = await runToolContract(searchIcsAdvisoriesTool, { vendor: 'BigVendor' });
+        expect(optional.structuredContent).toMatchObject({
+          results: [{ kevCves: ['CVE-2026-10035'] }],
+          kevFreshness: { stale: true },
+        });
+        expect(contentText(optional)).toContain('KEV freshness');
+        expect(http.calls).toHaveLength(1);
       });
     });
 

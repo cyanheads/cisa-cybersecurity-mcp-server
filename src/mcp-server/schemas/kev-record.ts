@@ -214,7 +214,7 @@ export function toMissingKevOutput(cveId: string): KevRecordOutput {
 export function renderKevRecord(record: KevRecordOutput): string[] {
   const lines: string[] = [`### ${record.cveId}`];
   if (!record.inKev) {
-    lines.push('**In KEV:** no — CISA has not confirmed exploitation in the wild for this CVE.');
+    lines.push('**In KEV:** no — absent from the held snapshot.');
     return lines;
   }
 

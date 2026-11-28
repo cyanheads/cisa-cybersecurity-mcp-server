@@ -13,6 +13,7 @@ import {
   READ_INPUT_HARD_CEILING,
   READ_INPUT_LIMITS,
 } from '@/mcp-server/read-limits.js';
+import { KevFreshnessSchema, renderKevFreshness } from '@/mcp-server/schemas/kev-freshness.js';
 import {
   CalendarDateInputSchema,
   CweIdInputSchema,
@@ -136,6 +137,7 @@ export const searchKevTool = tool('cisa_search_kev', {
   }),
 
   enrichment: {
+    kevFreshness: KevFreshnessSchema,
     totalCount: z.number().int().describe('Total matches before paging.'),
     truncated: z.boolean().optional().describe('True when the page limit capped this result.'),
     shown: z.number().int().optional().describe('Entries returned on this page.'),
@@ -173,6 +175,7 @@ export const searchKevTool = tool('cisa_search_kev', {
   },
 
   enrichmentTrailer: {
+    kevFreshness: { render: renderKevFreshness },
     catalog: {
       render: (catalog) =>
         `**Catalog:** ${catalog.catalogVersion} (released ${catalog.dateReleased}, ${catalog.count} entries, fetched ${catalog.fetchedAt})`,
@@ -258,9 +261,9 @@ export const searchKevTool = tool('cisa_search_kev', {
       directive: input.directive,
     };
 
-    const snapshot = await catalog.snapshot(ctx);
+    const { snapshot, kevFreshness } = await catalog.view(ctx);
     const asOf = catalog.asOf();
-    const matched = await catalog.search(filters, input.sortBy, input.order, ctx);
+    const matched = await catalog.search(filters, input.sortBy, input.order, ctx, snapshot);
     const items = matched.slice(offset, offset + limit);
     const page = {
       items,
@@ -281,6 +284,7 @@ export const searchKevTool = tool('cisa_search_kev', {
     applied.limit = String(limit);
 
     ctx.enrich({
+      kevFreshness,
       catalog: {
         catalogVersion: snapshot.catalogVersion,
         dateReleased: snapshot.dateReleased,
@@ -315,7 +319,7 @@ export const searchKevTool = tool('cisa_search_kev', {
       }
     }
     if (matched.length === 0) {
-      const counts = await catalog.filterCounts(filters, ctx);
+      const counts = await catalog.filterCounts(filters, ctx, snapshot);
       notices.push(zeroHitNotice(filters, counts, snapshot.records, asOf));
     }
 

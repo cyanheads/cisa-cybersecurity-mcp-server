@@ -10,8 +10,12 @@
  */
 
 import { logger, requestContextService } from '@cyanheads/mcp-ts-core/utils';
-import { INGEST_CONTENT_VERSION, readIngestContentVersion } from '@/services/csaf-mirror/ingest.js';
-import { getMirror } from './_mirror-context.js';
+import {
+  INGEST_CONTENT_VERSION,
+  readIngestCompletion,
+  readIngestContentVersion,
+} from '@/services/csaf-mirror/ingest.js';
+import { closeMirror, getMirror } from './_mirror-context.js';
 
 const context = requestContextService.createRequestContext({ operation: 'mirror:verify' });
 
@@ -19,16 +23,17 @@ const service = await getMirror();
 const mirror = service.mirrorInstance;
 const status = await mirror.status();
 const state = await service.state();
-const contentVersion = readIngestContentVersion(await mirror.raw());
+const handle = await mirror.raw();
+const contentVersion = readIngestContentVersion(handle);
 
 logger.info(
   `ICS advisory mirror status: ready=${state.ready}, status=${state.syncStatus}, total=${state.documentCount ?? 0}, checkpoint=${state.checkpoint ?? 'none'}, lastSuccessfulCheckpoint=${state.lastSuccessfulCheckpoint ?? 'none'}, failedDocumentCount=${state.failedDocumentCount ?? 'unknown'}, completedAt=${state.lastCompletedAt ?? 'never'}, contentVersion=${contentVersion ?? 'none'} (current ${INGEST_CONTENT_VERSION})`,
 );
 if (status.error) logger.warning(`Last sync error: ${status.error}`);
 
-if (!status.ready) {
+if (!state.ready) {
   logger.error('Mirror is NOT ready — run mirror:init to build the index.', context);
-  await mirror.close();
+  await closeMirror(service);
   process.exit(1);
 }
 
@@ -41,10 +46,12 @@ if (contentVersion === null || contentVersion < INGEST_CONTENT_VERSION) {
 const integrity = await mirror.store.integrityCheck();
 if (!integrity.ok) {
   logger.error(`SQLite integrity check FAILED: ${integrity.results.join('; ')}`, context);
-  await mirror.close();
+  await closeMirror(service);
   process.exit(1);
 }
 
 logger.info('ICS advisory mirror integrity check passed.');
-await service.close();
-process.exit(state.syncStatus === 'partial' ? 1 : 0);
+const { archiveRetryRequired } = readIngestCompletion(handle);
+if (archiveRetryRequired) logger.warning('The archive is incomplete. Run mirror:init to retry it.');
+await closeMirror(service);
+process.exit(state.syncStatus === 'partial' || archiveRetryRequired ? 1 : 0);

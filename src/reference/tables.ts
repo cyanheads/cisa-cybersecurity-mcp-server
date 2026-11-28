@@ -278,19 +278,19 @@ export const REFERENCE_BLOCKS: Record<ReferenceTopic, ReferenceBlock> = {
   sources: {
     title: 'Live data sources',
     summary:
-      'What this server currently holds, read from in-process state with no network call — so it answers while another tool is failing. Use it to check whether the KEV snapshot has loaded and whether the ICS advisory index has finished seeding.',
+      'What this server currently holds, read from in-process state with no network call. Use it to check when the KEV snapshot was verified and whether the ICS advisory index is readable or has partial coverage.',
     entries: [
       {
         key: 'kev',
         label: 'KEV catalog snapshot',
         description:
-          'An in-memory snapshot of the KEV JSON feed, refreshed with a conditional GET on its cron; refreshCron reads off when the schedule is disabled. catalogVersion and count are null until the first load lands.',
+          'An in-memory snapshot of the KEV JSON feed, refreshed with a conditional GET on its cron. kevFreshness reports the last attempted check and last successful verification, and marks a retained snapshot stale after a failed check. catalogVersion and count are null until a snapshot loads.',
       },
       {
         key: 'csafMirror',
         label: 'ICS advisory index',
         description:
-          'A local SQLite index of the full CSAF advisory corpus, refreshed once at startup and then on a schedule unless the operator turned refresh off. ready stays true after the first completed sync. A partial refresh keeps applied rows readable, reports failedDocumentCount, and retries unresolved documents next time; lastCompletedAt and lastSuccessfulCheckpoint identify the last wholly successful sync, while checkpoint tracks ingested revisions. A busy index is transient: retry shortly. unavailableReason identifies permanent open failures fixed through CISA_CSAF_MIRROR_PATH.',
+          'A local SQLite index of the CSAF advisory corpus, refreshed once at startup and then on a schedule unless the operator turned refresh off. ready means the index is readable, even after a partial seed with usable rows. A partial seed or refresh retains applied rows and reports failedDocumentCount. lastCompletedAt and lastSuccessfulCheckpoint identify the last wholly successful sync, while checkpoint tracks ingested revisions. A busy index is transient: retry shortly. unavailableReason identifies permanent open failures fixed through CISA_CSAF_MIRROR_PATH.',
       },
       {
         key: 'vulnrichment',

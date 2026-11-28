@@ -12,12 +12,13 @@
  * @module tests/integration/csaf-mirror.test
  */
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sqliteMirrorStore } from '@cyanheads/mcp-ts-core/mirror';
 import { createFetchMock, createMockContext } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CsafMirrorService,
   getCsafMirror,
@@ -64,6 +65,21 @@ function seedArchiveResponse(): Response {
     /* The manifest itself lives alongside the documents; the ingester's include
      * predicate excludes only the OT index.json, so exercise that exclusion too. */
     { name: 'CSAF-develop/csaf_files/OT/white/index.json', data: '{}' },
+  ]);
+}
+
+function incompleteArchive(includeUsable: boolean, usableDocument = FULL_ADVISORY): Response {
+  const archivePrefix = 'CSAF-develop/csaf_files/OT/white/';
+  return buildTarGzResponse([
+    ...(includeUsable
+      ? [{ name: `${archivePrefix}${FULL_PATH}`, data: JSON.stringify(usableDocument) }]
+      : []),
+    { name: `${archivePrefix}${SPARSE_PATH}`, data: '{broken' },
+    { name: `${archivePrefix}${REPUBLISHED_PATH}`, data: '{}' },
+    { name: `${archivePrefix}2026/subdir/ignored.json`, data: '{broken' },
+    { name: `${archivePrefix}${FULL_PATH}.sha512`, data: '{broken' },
+    { name: `${archivePrefix}index.json`, data: '{broken' },
+    { name: 'CSAF-develop/csaf_files/IT/white/2026/ignored.json', data: '{broken' },
   ]);
 }
 
@@ -146,15 +162,294 @@ WHERE advisoryId = 'ICSA-26-260-08';
     http.install();
     try {
       const mirror = getCsafMirror();
-      await mirror.mirrorInstance.runSync({ mode: 'init', signal: AbortSignal.timeout(30_000) });
+      await mirror.sync('init', AbortSignal.timeout(30_000));
       expect(await mirror.ready()).toBe(true);
       const state = await mirror.state();
       expect(state.documentCount).toBe(3);
       expect(state.syncStatus).toBe('complete');
+      expect(state.failedDocumentCount).toBe(0);
+      expect(state.lastCompletedAt).toBeTypeOf('string');
+      expect(state.lastSuccessfulCheckpoint).toBe(state.checkpoint);
     } finally {
       http.restore();
     }
   }, 30000);
+
+  it.each([true, false])(
+    'persists an incomplete first archive with usable rows=%s',
+    async (usable) => {
+      const mirror = getCsafMirror();
+      const lease = mirror.mirrorInstance.store.syncLease;
+      if (!lease) throw new Error('Expected the SQLite sync lease');
+      const commit = lease.commit.bind(lease);
+      const readinessAfterPage: boolean[] = [];
+      const observePages = vi.spyOn(lease, 'commit').mockImplementation(async (...args) => {
+        const result = await commit(...args);
+        if (args[2]?.length) {
+          expect(await mirror.mirrorInstance.store.count()).toBe(1);
+          readinessAfterPage.push(await mirror.ready());
+        }
+        return result;
+      });
+      const http = createFetchMock([
+        {
+          match: CSAF_ARCHIVE_URL,
+          respond: async () => {
+            expect(await mirror.state()).toMatchObject({ ready: false, syncStatus: 'in_progress' });
+            return incompleteArchive(usable);
+          },
+        },
+      ]);
+      http.install();
+      try {
+        await expect(mirror.autoInit()).rejects.toThrow(/partial.*2 document.*mirror:init/);
+        expect(readinessAfterPage).toEqual(usable ? [false] : []);
+        expect(await mirror.contentState()).toMatchObject({ stored: null, stale: true });
+      } finally {
+        observePages.mockRestore();
+        http.restore();
+      }
+
+      await mirror.close();
+      resetCsafMirror();
+      const reopened = initCsafMirror({ mirrorPath: join(dir, 'csaf.sqlite3'), timeoutMs: 5000 });
+      expect(await reopened.ready()).toBe(usable);
+      expect(await reopened.availability()).toEqual({ status: usable ? 'ready' : 'not_ready' });
+      expect(await reopened.state()).toMatchObject({
+        ready: usable,
+        documentCount: usable ? 1 : null,
+        checkpoint: usable ? expect.any(String) : null,
+        syncStatus: 'partial',
+        failedDocumentCount: 2,
+        lastCompletedAt: null,
+        lastSuccessfulCheckpoint: null,
+      });
+      if (usable) {
+        const page = await reopened.search(
+          { sortBy: 'revised', order: 'desc', limit: 1, offset: 0 },
+          createMockContext(),
+        );
+        expect(page.total).toBe(1);
+        expect(page.items.map((item) => item.advisoryId)).toEqual(['ICSA-26-260-07']);
+        expect(await reopened.getAdvisory('ICSA-26-260-07')).toBeDefined();
+      }
+      const retry = createFetchMock([{ match: CSAF_ARCHIVE_URL, respond: seedArchiveResponse }]);
+      const retryLease = reopened.mirrorInstance.store.syncLease;
+      if (!retryLease) throw new Error('Expected the SQLite sync lease');
+      const retryCommit = retryLease.commit.bind(retryLease);
+      const readinessBeforeCompletion: boolean[] = [];
+      let interruptCompletion = true;
+      const observeCompletion = vi
+        .spyOn(retryLease, 'commit')
+        .mockImplementation(async (...args) => {
+          if (args[1].status === 'complete') {
+            readinessBeforeCompletion.push(await reopened.ready());
+            if (interruptCompletion) {
+              interruptCompletion = false;
+              throw new Error('Simulated interruption at archive completion');
+            }
+          }
+          return retryCommit(...args);
+        });
+      retry.install();
+      try {
+        await expect(reopened.sync('refresh', AbortSignal.timeout(5000))).rejects.toThrow(
+          /mirror:init/,
+        );
+        expect(await reopened.maintain({ autoInit: false, refresh: true })).toBeUndefined();
+        expect(retry.calls).toHaveLength(0);
+        await expect(reopened.maintain({ autoInit: true, refresh: true })).rejects.toThrow(
+          'Simulated interruption',
+        );
+        expect(await reopened.contentState()).toMatchObject({ stored: null, stale: true });
+        expect(await reopened.state()).toMatchObject({
+          ready: usable,
+          lastSuccessfulCheckpoint: null,
+          lastCompletedAt: null,
+          failedDocumentCount: 2,
+        });
+        expect(await reopened.maintain({ autoInit: true, refresh: true })).toMatchObject({
+          mode: 'init',
+          ran: true,
+        });
+        expect(retry.calls.map(({ request }) => request.url)).toEqual([
+          CSAF_ARCHIVE_URL,
+          CSAF_ARCHIVE_URL,
+        ]);
+        expect(readinessBeforeCompletion).toEqual([usable, usable]);
+        expect(await reopened.state()).toMatchObject({
+          ready: true,
+          documentCount: 3,
+          syncStatus: 'complete',
+          failedDocumentCount: 0,
+          lastCompletedAt: expect.any(String),
+          lastSuccessfulCheckpoint: expect.any(String),
+        });
+      } finally {
+        observeCompletion.mockRestore();
+        retry.restore();
+      }
+    },
+  );
+
+  it('requires an archive retry after an explicit partial re-init of a current index', async () => {
+    const mirror = getCsafMirror();
+    let partial = false;
+    const revised = {
+      ...FULL_ADVISORY,
+      document: {
+        ...FULL_ADVISORY.document,
+        tracking: {
+          ...FULL_ADVISORY.document.tracking,
+          current_release_date: '2026-10-01T00:00:00Z',
+        },
+      },
+    };
+    const http = createFetchMock([
+      {
+        match: CSAF_ARCHIVE_URL,
+        respond: () => (partial ? incompleteArchive(true, revised) : seedArchiveResponse()),
+      },
+    ]);
+    http.install();
+    try {
+      await mirror.autoInit();
+      const before = await mirror.state();
+      partial = true;
+      await expect(mirror.sync('init', AbortSignal.timeout(5000))).rejects.toThrow(
+        /partial.*2 document/,
+      );
+      expect(await mirror.state()).toMatchObject({
+        ready: true,
+        checkpoint: '2026-10-01T00:00:00Z',
+        documentCount: 3,
+        syncStatus: 'partial',
+        failedDocumentCount: 2,
+        lastCompletedAt: before.lastCompletedAt,
+        lastSuccessfulCheckpoint: before.lastSuccessfulCheckpoint,
+      });
+      expect(await mirror.getAdvisory('ICSA-14-035-01')).toBeDefined();
+      expect(await mirror.contentState()).toMatchObject({
+        stored: INGEST_CONTENT_VERSION,
+        stale: false,
+      });
+      await mirror.close();
+      resetCsafMirror();
+      const reopened = initCsafMirror({ mirrorPath: join(dir, 'csaf.sqlite3'), timeoutMs: 5000 });
+      await expect(reopened.sync('refresh', AbortSignal.timeout(5000))).rejects.toThrow(
+        /mirror:init/,
+      );
+      expect(http.calls.map(({ request }) => request.url)).toEqual([
+        CSAF_ARCHIVE_URL,
+        CSAF_ARCHIVE_URL,
+      ]);
+      partial = false;
+      expect(await reopened.maintain({ autoInit: true, refresh: true })).toMatchObject({
+        mode: 'init',
+        ran: true,
+      });
+      expect((await reopened.state()).syncStatus).toBe('complete');
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('keeps both applied pages when an archive ends with a malformed document', async () => {
+    const prefix = 'CSAF-develop/csaf_files/OT/white/2026/';
+    const advisories = Array.from({ length: 201 }, (_, index) => {
+      const id = `ICSA-26-260-07-${String(index).padStart(3, '0')}`;
+      return {
+        name: `${prefix}${id.toLowerCase()}.json`,
+        data: JSON.stringify(sparseAdvisoryAs(id, '2026-09-18T00:00:00Z')),
+      };
+    });
+    const http = createFetchMock([
+      {
+        match: CSAF_ARCHIVE_URL,
+        respond: () =>
+          buildTarGzResponse([
+            ...advisories,
+            { name: `${prefix}icsa-26-999-01.json`, data: '{broken' },
+          ]),
+      },
+    ]);
+    http.install();
+    try {
+      const mirror = getCsafMirror();
+      await expect(mirror.autoInit()).rejects.toThrow(/partial.*1 document/);
+      expect(await mirror.state()).toMatchObject({ ready: true, documentCount: 201 });
+      const filters = { sortBy: 'revised', order: 'asc', limit: 200, offset: 0 } as const;
+      const first = await mirror.search(filters, createMockContext());
+      const second = await mirror.search({ ...filters, offset: 200 }, createMockContext());
+      const past = await mirror.search({ ...filters, offset: 201 }, createMockContext());
+      expect(first.items).toHaveLength(200);
+      expect(second).toMatchObject({ total: 201, items: [{ advisoryId: 'ICSA-26-260-07-200' }] });
+      expect(past).toEqual({ total: 201, items: [] });
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('operator commands distinguish a readable partial archive from a complete seed', async () => {
+    const fixture = join(dir, 'archive.tar.gz');
+    const preload = join(dir, 'fixture.ts');
+    writeFileSync(
+      preload,
+      `
+      globalThis.fetch = async (input) => {
+        const url = input instanceof Request ? input.url : String(input);
+        if (url !== ${JSON.stringify(CSAF_ARCHIVE_URL)}) throw new Error('Unexpected fetch: ' + url);
+        return new Response(await Bun.file(process.env.TEST_CSAF_FIXTURE).bytes());
+      };
+    `,
+    );
+    function command(name: 'init' | 'refresh' | 'verify') {
+      const result = spawnSync(
+        'bun',
+        [
+          '--preload',
+          preload,
+          '--tsconfig-override',
+          'tsconfig.mirror.json',
+          `scripts/csaf-mirror-${name}.ts`,
+        ],
+        {
+          env: {
+            ...process.env,
+            CISA_CSAF_MIRROR_PATH: join(dir, 'csaf.sqlite3'),
+            LOGS_DIR: join(dir, 'logs'),
+            NODE_ENV: 'production',
+            TEST_CSAF_FIXTURE: fixture,
+          },
+          encoding: 'utf8',
+          timeout: 10_000,
+        },
+      );
+      expect(result.error).toBeUndefined();
+      return { status: result.status, output: result.stdout + result.stderr };
+    }
+
+    writeFileSync(fixture, new Uint8Array(await incompleteArchive(true).arrayBuffer()));
+    const partial = command('init');
+    expect(partial.status, partial.output).toBe(1);
+    expect(partial.output).toContain('init is partial: 2 document(s) failed');
+    const verifyPartial = command('verify');
+    expect(verifyPartial.status, verifyPartial.output).toBe(1);
+    expect(verifyPartial.output).toContain('ready=true, status=partial, total=1');
+    expect(verifyPartial.output).toContain('failedDocumentCount=2');
+    expect(verifyPartial.output).toContain('Run mirror:init to retry it');
+    const blocked = command('refresh');
+    expect(blocked.status, blocked.output).toBe(1);
+    expect(blocked.output).toContain('Run mirror:init first');
+
+    writeFileSync(fixture, new Uint8Array(await seedArchiveResponse().arrayBuffer()));
+    const init = command('init');
+    expect(init.status, init.output).toBe(0);
+    const verifyComplete = command('verify');
+    expect(verifyComplete.status, verifyComplete.output).toBe(0);
+    expect(verifyComplete.output).toContain('ready=true, status=complete, total=3');
+    expect(verifyComplete.output).toContain('failedDocumentCount=0');
+  });
 
   it('seeks all canonical siblings in ID order without mixing series or base prefixes', async () => {
     const numericRevisions = Array.from({ length: 105 }, (_, index) => `ICSA-16-231-01-${index}`);
@@ -184,7 +479,7 @@ WHERE advisoryId = 'ICSA-26-260-08';
     http.install();
     try {
       const mirror = getCsafMirror();
-      await mirror.mirrorInstance.runSync({ mode: 'init', signal: AbortSignal.timeout(30_000) });
+      await mirror.sync('init', AbortSignal.timeout(30_000));
       expect(await mirror.getAdvisory('ICSA-16-231-010')).toBeDefined();
       expect(await mirror.getAdvisory('ICSA-16-231-01B')).toBeUndefined();
       expect(await mirror.getAdvisorySiblingIds('ICSA-16-231-01B')).toEqual(siblingIds);
@@ -235,10 +530,7 @@ WHERE advisoryId = 'ICSA-26-260-08';
     ]);
     http.install();
     try {
-      await getCsafMirror().mirrorInstance.runSync({
-        mode: 'init',
-        signal: AbortSignal.timeout(30_000),
-      });
+      await getCsafMirror().sync('init', AbortSignal.timeout(30_000));
     } finally {
       http.restore();
     }
@@ -274,10 +566,7 @@ WHERE advisoryId = 'ICSA-26-260-08';
       ]);
       http.install();
       try {
-        await getCsafMirror().mirrorInstance.runSync({
-          mode: 'init',
-          signal: AbortSignal.timeout(30_000),
-        });
+        await getCsafMirror().sync('init', AbortSignal.timeout(30_000));
       } finally {
         http.restore();
       }
@@ -961,10 +1250,7 @@ WHERE advisoryId = 'ICSA-26-260-08';
       ]);
       http.install();
       try {
-        await getCsafMirror().mirrorInstance.runSync({
-          mode: 'init',
-          signal: AbortSignal.timeout(30_000),
-        });
+        await getCsafMirror().sync('init', AbortSignal.timeout(30_000));
       } finally {
         http.restore();
       }
@@ -1089,10 +1375,7 @@ WHERE advisoryId = 'ICSA-26-260-08';
       ]);
       http.install();
       try {
-        await getCsafMirror().mirrorInstance.runSync({
-          mode: 'init',
-          signal: AbortSignal.timeout(30_000),
-        });
+        await getCsafMirror().sync('init', AbortSignal.timeout(30_000));
       } finally {
         http.restore();
       }
@@ -1187,10 +1470,7 @@ WHERE advisoryId = 'ICSA-26-260-08';
       ]);
       http.install();
       try {
-        await getCsafMirror().mirrorInstance.runSync({
-          mode: 'init',
-          signal: AbortSignal.timeout(30_000),
-        });
+        await getCsafMirror().sync('init', AbortSignal.timeout(30_000));
       } finally {
         http.restore();
       }
@@ -1313,10 +1593,7 @@ WHERE advisoryId = 'ICSA-26-260-08';
       ]);
       http.install();
       try {
-        await getCsafMirror().mirrorInstance.runSync({
-          mode: 'init',
-          signal: AbortSignal.timeout(30_000),
-        });
+        await getCsafMirror().sync('init', AbortSignal.timeout(30_000));
       } finally {
         http.restore();
       }
@@ -1435,10 +1712,7 @@ WHERE advisoryId = 'ICSA-26-260-08';
       const http = createFetchMock([archiveRoute()]);
       http.install();
       try {
-        await getCsafMirror().mirrorInstance.runSync({
-          mode: 'init',
-          signal: AbortSignal.timeout(30_000),
-        });
+        await getCsafMirror().sync('init', AbortSignal.timeout(30_000));
       } finally {
         http.restore();
       }

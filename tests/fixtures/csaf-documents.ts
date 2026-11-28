@@ -7,6 +7,13 @@
  * @module tests/fixtures/csaf-documents
  */
 
+/** Document-wide guidance with the optional titles and literal text used by CSAF notes. */
+export const DOCUMENT_NOTES = [
+  { category: 'general', title: 'Workarounds', text: 'Use the VPN gateway. \nKeep it patched.\n' },
+  { category: 'general', text: 'Review <configuration>.' },
+  { category: 'general', title: 'Workarounds', text: 'Keep network access limited.' },
+];
+
 /** A fully-populated coordinator-authored ICSA advisory. */
 export const FULL_ADVISORY = {
   document: {

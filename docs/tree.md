@@ -1,6 +1,6 @@
 # cisa-cybersecurity-mcp-server - Directory Structure
 
-Generated on: 2026-11-14 06:18:45
+Generated on: 2026-11-28 00:46:52
 
 ```text
 cisa-cybersecurity-mcp-server/
@@ -157,6 +157,7 @@ cisa-cybersecurity-mcp-server/
 │   │   │       └── kev-entry.resource.ts
 │   │   ├── schemas/
 │   │   │   ├── advisory.ts
+│   │   │   ├── kev-freshness.ts
 │   │   │   └── kev-record.ts
 │   │   ├── tools/
 │   │   │   └── definitions/

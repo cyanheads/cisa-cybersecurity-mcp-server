@@ -272,7 +272,7 @@ describe('renderKevRecord', () => {
     const lines = renderKevRecord(toMissingKevOutput('CVE-2099-00001'));
     expect(lines).toEqual([
       '### CVE-2099-00001',
-      '**In KEV:** no — CISA has not confirmed exploitation in the wild for this CVE.',
+      '**In KEV:** no — absent from the held snapshot.',
     ]);
   });
 });

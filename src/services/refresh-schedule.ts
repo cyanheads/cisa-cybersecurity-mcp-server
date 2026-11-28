@@ -15,7 +15,7 @@ import type { KevCatalogService } from '@/services/kev-catalog/kev-catalog-servi
 
 /** Options for {@link startBackgroundRefresh}. */
 export interface BackgroundRefreshOptions {
-  /** Seed a never-synced index, or re-ingest a content-stale one. Gates nothing else. */
+  /** Seed the index, retry an incomplete archive, or re-ingest stale content. */
   csafMirrorAutoInit: boolean;
   /** Cron for the advisory index refresh; `off` disables it and the boot refresh. */
   csafRefreshCron: string;
@@ -30,8 +30,8 @@ export interface BackgroundRefreshOptions {
  * entry point owns the promise — and it never rejects: a failed pass is
  * logged, and the index keeps serving whatever it holds.
  *
- * The boot pass is the same `maintain()` the scheduled job runs: a never-synced
- * or content-stale index seeds or re-ingests (under auto-init), a current one
+ * The boot pass is the same `maintain()` the scheduled job runs: a missing,
+ * incomplete, or stale archive is applied under auto-init; a current index
  * refreshes once (unless its cron is off). Running a refresh at boot as well as
  * on the schedule covers the short-lived launch that never reaches a tick.
  */
@@ -50,7 +50,7 @@ export async function startBackgroundRefresh(options: BackgroundRefreshOptions):
     } catch (error: unknown) {
       if (signal.aborted) return;
       logger.warning(
-        `ICS advisory index boot sync failed; a never-seeded index reports mirror_not_ready, an existing one keeps serving its current rows, and the next scheduled pass retries: ${
+        `ICS advisory index sync failed; readable rows remain available and the next scheduled pass retries: ${
           error instanceof Error ? error.message : String(error)
         }`,
       );
@@ -94,7 +94,7 @@ export async function startBackgroundRefresh(options: BackgroundRefreshOptions):
       async () => {
         await maintain(true);
       },
-      'Incremental refresh of the ICS advisory index; seeds it first under auto-init when it has never synced',
+      'Refresh the ICS advisory index, or apply the full archive under auto-init when required',
       signal,
     ),
   ]);

@@ -19,6 +19,7 @@ import {
   presentSections,
   renderAdvisoryAcknowledgments,
   renderAdvisoryHeader,
+  renderAdvisoryNotes,
   renderAdvisoryProducts,
   renderAdvisoryReferences,
   renderAdvisoryRevisions,
@@ -58,6 +59,7 @@ describe('presentSections', () => {
     expect(presentSections(doc)).toEqual([
       'advisory',
       'summary',
+      'notes',
       'products',
       'vulnerabilities',
       'revisionHistory',
@@ -142,6 +144,23 @@ describe('cvesNarrowingHint / renderOutlineCves', () => {
 });
 
 describe('renderAdvisoryHeader', () => {
+  it('renders note whitespace, blank lines, and Markdown syntax as source text', () => {
+    const text = '  <b>workaround</b> \r\n\r\n- Keep it *patched*.\n';
+    const html = execFileSync(
+      'bun',
+      ['-e', 'process.stdout.write(Bun.markdown.html(await Bun.stdin.text()))'],
+      {
+        input: renderAdvisoryNotes([{ category: 'general', text }]).join('\n'),
+        encoding: 'utf8',
+      },
+    );
+    expect(html).toContain(
+      '<strong>Text:</strong>   &lt;b&gt;workaround&lt;/b&gt; \r<br />\n\r<br />\n- Keep it *patched*.\n',
+    );
+    expect(html).not.toContain('<ul>');
+    expect(html).not.toContain('<strong>Title:</strong>');
+  });
+
   it('renders upstream text literally across every shared section renderer', () => {
     const doc = normalizeAdvisory(FULL_ADVISORY, '2026/icsa-26-260-07.json');
     if (!doc) throw new Error('expected document');

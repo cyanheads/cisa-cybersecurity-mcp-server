@@ -12,7 +12,7 @@
  */
 
 import { logger } from '@cyanheads/mcp-ts-core/utils';
-import { exitIfSkipped, getMirror } from './_mirror-context.js';
+import { closeMirror, exitIfSkipped, getMirror } from './_mirror-context.js';
 
 const mirror = await getMirror();
 logger.info('Starting ICS advisory mirror refresh.');
@@ -30,6 +30,6 @@ try {
   logger.warning(error instanceof Error ? error.message : String(error));
   exitCode = 1;
 } finally {
-  await mirror.close();
+  await closeMirror(mirror);
 }
 process.exit(exitCode);
