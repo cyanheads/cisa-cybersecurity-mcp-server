@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-11-27 · ⚠️ Breaking
+
+Preserve advisory notes and disclose incomplete CISA data.
+
 ## [0.5.0](changelog/0.5.x/0.5.0.md) — 2026-11-13 · ⚠️ Breaking
 
 CISA advisory reads retain vulnerability references and ICS search finds republished advisories by their originating vendor IDs.
