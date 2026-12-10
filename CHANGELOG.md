@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.1](changelog/0.6.x/0.6.1.md) — 2026-12-10
+
+Expand ICS advisory search and bind search cursors to their queries.
+
 ## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-11-27 · ⚠️ Breaking
 
 Preserve advisory notes and disclose incomplete CISA data.
