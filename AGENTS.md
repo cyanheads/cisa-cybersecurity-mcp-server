@@ -2,9 +2,9 @@
 
 **Server:** cisa-cybersecurity-mcp-server
 **Version:** 0.6.0
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.24`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
+**MCP SDK:** `@modelcontextprotocol/server` 2.5.0 (resolved)
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -44,7 +44,7 @@ No prompts: every workflow here is a direct lookup or a filtered search the tool
 **Invariants worth keeping**
 
 - Five read tools advertise a 1,000 hard ceiling and share workload caps in `src/mcp-server/read-limits.ts`: CVE status 200, SSVC 50, KEV search 100, ICS search 50, alerts 30. `CISA_CLAMP_OVERSIZED_INPUTS=true` bounds requests with explicit batch `unprocessedIds` or page continuation; false throws non-retryable `read_limit_exceeded`. Clamping logs and increments `mcp.cisa.input.normalized`; counts cover processed CVEs only.
-- KEV continuation takes the offset from its cursor and the page size from the current request. Alert continuation binds feed and GUID within the available current or cached window. An unavailable anchor gives empty items and restart guidance, never an inferred eviction or historical completeness claim.
+- KEV and ICS continuations bind the offset to the issuing tool, filters and sort. The current request chooses page size and KEV detail. Previously issued offset cursors remain readable. Alert continuation binds feed and GUID within the available current or cached window. An unavailable anchor gives empty items and restart guidance, never an inferred eviction or historical completeness claim.
 - SSVC results expose `outcome`; `fetch_failed` counts toward `failedCount`, never `notFoundCount`. Partial failures cannot support a notice claiming no SSVC exists; all processed lookups failing remains retryable `enrichment_source_unavailable`.
 - Both advisory outline arms retain the complete `advisory` header, including URLs and attribution. Remediations, flags, and threats retain `groupIds`; grouped `productIds` union direct IDs with group members in document order, while direct-only arrays keep their order and duplicates. Unresolved references remain unresolved. Ingest content version 4 backfills vulnerability references, FIRST CVSS v4 vectors, and vendor advisory search data on unchanged documents. Ingest content version 5 backfills document-wide notes and recognizes the additional FIRST calculator paths. Fields introduced by re-ingest stay optional on older rows.
 - Boot never depends on the advisory corpus. KEV, SSVC, and alert tools serve from the first request; the index seeds in the background and reports `mirror_not_ready` until it lands.
@@ -58,7 +58,7 @@ No prompts: every workflow here is a direct lookup or a filtered search the tool
 - Partial seeds and refreshes retain applied rows, their ingested high-water `checkpoint` and the prior successful-completion markers. A mixed first seed can serve its usable rows. Zero hits disclose missing coverage. Retry an incomplete archive with `init` and an incomplete manifest with `refresh`.
 - Closing cancels pending boot preflight, active sync, and first-seed retries before closing the store. An automatic first seed skipped under contention rechecks with an unref'd delay capped at five seconds until ready or closed; a seed that fails waits for the next scheduled pass instead. Cron `off` does not disable the recheck, while auto-init false does.
 - Two processes never sync one index at once. Seed and refresh go through `CsafMirrorService.sync()`, whose `mirror_meta` lease (`sync-lease.ts`) covers preflight and coordinates with older server and CLI versions; the framework lease additionally fences page and state commits. Never call `mirrorInstance.runSync()` directly outside tests.
-- Raise `INGEST_CONTENT_VERSION` (`src/services/csaf-mirror/ingest.ts`) whenever ingest would store different content for a document upstream has not revised — a row field, the stored document, a junction table. `refresh` never revisits an unchanged document, so without the bump the change never reaches an existing index. A new auxiliary table also needs a migration and a raised store-spec `version`.
+- When a projection changes, backfill unchanged advisories too. Schema migration 4 can build its FTS column from the stored normalized document. If the required data exists only upstream, raise `INGEST_CONTENT_VERSION` in `src/services/csaf-mirror/ingest.ts` to request an archive re-ingest. Incremental refresh visits only revised documents. A new auxiliary table needs a migration and a raised store-spec `version`.
 - Report the computed BOD 26-04 timeline and CISA's assigned KEV due date separately. Assess agreement only when the KEV entry cites BOD 26-04, exposure is stated, and both values can be compared.
 - Preserve definitions from branches, `full_product_names`, and relationships; never synthesize dangling IDs. Relationship references are flat fields and `identificationHelper` is lossless JSON text. Product selection retains whole-document totals and marks `selected` independently of legacy `truncated`.
 - Advisory Markdown escapes upstream text at rendering only; stored and structured strings stay verbatim. Verify literal placeholders through a Markdown parser and retain usable URL destinations.
@@ -445,7 +445,7 @@ The `mirror:*` commands select `tsconfig.mirror.json`: current source modules in
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — env-var parity, root-anchored bundle exclusions, plugin manifests, and published skills (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` author, env-var parity, root-anchored bundle exclusions, plugin manifests, and published skills (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -469,7 +469,7 @@ The `mirror:*` commands select `tsconfig.mirror.json`: current source modules in
 
 ## Bundling
 
-`npm run bundle` produces a `.mcpb` extension bundle for one-click install in Claude Desktop. The pack step is followed by `scripts/clean-mcpb.ts`, which prunes dev dependencies (`mcpb clean`) and strips four classes of `node_modules/**` content that root-anchored `.mcpbignore` patterns cannot reach: dependency-shipped agent docs (`framework-skills/`, `skills/`, `.claude/`, `.agents/`, `AGENTS.md`, and `CLAUDE.md` at a package root, plus `SKILL.md` anywhere), preserving runtime directories such as the SDK's `dist/ext/skills/`, platform-specific native bindings that would lock the bundle to the platform it was packed on (`NATIVE_BINDING_ENTRY`), node-gyp build output beside a `binding.gyp` (compiled addons stay), and build-only sources (`BUILD_ONLY_ENTRY`), including framework development files.
+`npm run bundle` produces a `.mcpb` extension bundle for one-click install in Claude Desktop. The pack step is followed by `scripts/clean-mcpb.ts`, which prunes dev dependencies (`mcpb clean`) and strips five classes of `node_modules/**` content that root-anchored `.mcpbignore` patterns cannot reach: dependency-shipped agent docs (`framework-skills/`, `skills/`, `.claude/`, `.agents/`, `AGENTS.md`, and `CLAUDE.md` at a package root, plus `SKILL.md` anywhere), preserving runtime directories such as the SDK's `dist/ext/skills/`, platform-specific native bindings that would lock the bundle to the platform it was packed on (`NATIVE_BINDING_ENTRY`), node-gyp build output beside a `binding.gyp` (compiled addons stay), build-only sources (`BUILD_ONLY_ENTRY`), including framework development files, and dependency test suites at package roots plus `*.test.*` and `*.spec.*` scripts.
 
 `better-sqlite3` is a regular dependency here and the bundle **carries it**: the npm tarball ships all eight platform prebuilds and `lib/binding.js` picks one at runtime, so the bundle stays cross-platform with no install script and no node-gyp step. `BUILD_ONLY_ENTRY` strips only its `deps/` and `src/` trees — 9.8 MB of SQLite C source used solely for a source build — and never `prebuilds/`, which must survive. That is why it is a separate literal from `NATIVE_BINDING_ENTRY`, whose whole job is removing platform-locked natives. The regexes are duplicated in `scripts/lint-packaging.ts`; the files' own comments require editing them together. Under Bun the driver is never loaded at all — `openSqliteHandle` uses the built-in `bun:sqlite`.
 
@@ -477,7 +477,7 @@ An `.mcpb` user has no shell into the bundle, which is why the advisory index se
 
 **Adding an env var requires both files:** `server.json` (registry discovery, `environmentVariables[]`) and `manifest.json` (bundle install UX, `mcp_config.env` + `user_config`). `lint:packaging` (run by `devcheck`) verifies the env var names match, that every `user_config` option is wired into `mcp_config.env` as `"X": "${user_config.X}"` (the host substitutes nothing else — `"${X}"` reaches the server as that literal string), and that an optional string option carries `"default": ""`.
 
-**README install badges** (Claude Desktop `.mcpb`, Cursor, VS Code) and the `base64` / `encodeURIComponent` config-generation commands are ship-time concerns — run the `polish-docs-meta` skill, which carries the badge format, layout, and generation snippets in `framework-skills/polish-docs-meta/references/readme.md`.
+**README install badges** (Claude Desktop `.mcpb`, Codex, GitHub Copilot) and the `encodeURIComponent` config-generation command are ship-time concerns — run the `polish-docs-meta` skill, which carries the badge format, layout, and generation snippets in `framework-skills/polish-docs-meta/references/readme.md`.
 
 ---
 
@@ -531,7 +531,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 
 ## Checklist
 
-- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.transform()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`)
+- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; `.transform()` is allowed in input schemas, where JSON Schema lists the input type)
 - [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
@@ -545,7 +545,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 - [ ] Advisory output still carries `url`, `csafUrl`, and `attribution`; no DHS seal, CISA logo, or implied endorsement anywhere
 - [ ] Registered in `createApp()` arrays (directly or via barrel exports)
 - [ ] Tests use `createMockContext()` from `@cyanheads/mcp-ts-core/testing`
-- [ ] `plugin.json` + `mcp.json` (Agent Plugins 1.0.0 — read by Codex, Cursor, GitHub Copilot, VS Code, Kiro) populated — `plugin.json` `name` = the unscoped repo name (lowercase `a-z`, `0-9`, `-`, `.` only); `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` from `package.json`; no other top-level field, `extensions` included. `mcp.json` holds one `"type": "stdio"` entry keyed by the unscoped name, `npx -y <full package name>`, and the same fixed `env` as `.codex-plugin/mcp.json`. Neither file carries a user-supplied variable (no `""`, no `${…}` besides `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`): keys reach Codex through `.codex-plugin/mcp.json` `env_vars`, which works only while `.codex-plugin/plugin.json` keeps `"mcpServers": "./.codex-plugin/mcp.json"`
+- [ ] `plugin.json` + `mcp.json` (Agent Plugins 1.0.0 — read by Codex, GitHub Copilot, VS Code, Kiro) populated — `plugin.json` `name` = the unscoped repo name (lowercase `a-z`, `0-9`, `-`, `.` only); `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` from `package.json`; no other top-level field, `extensions` included. `mcp.json` holds one `"type": "stdio"` entry keyed by the unscoped name, `npx -y <full package name>`, and the same fixed `env` as `.codex-plugin/mcp.json`. Neither file carries a user-supplied variable (no `""`, no `${…}` besides `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`): keys reach Codex through `.codex-plugin/mcp.json` `env_vars`, which works only while `.codex-plugin/plugin.json` keeps `"mcpServers": "./.codex-plugin/mcp.json"`
 - [ ] `.codex-plugin/plugin.json` populated — `name`, `version`, `description`, `repository`, `license` from `package.json`; `interface.displayName` = the unscoped repo name (never the npm scope — `lint:packaging` enforces this); `interface.shortDescription` from `package.json` description
 - [ ] `.codex-plugin/mcp.json` updated — server name key is the unscoped repo name; every user-supplied variable (API key, contact email, instance URL) is listed in `env_vars` so Codex forwards it from the user's environment. Never write `"KEY": ""` into `env` — an empty value replaces the user's exported key and is read as unset
 - [ ] `.claude-plugin/plugin.json` populated — `name`, `version`, `description`, `author`, `repository`, `license`, `keywords` from `package.json`; inline `mcpServers` entry keyed by the unscoped repo name. Every user-supplied variable is declared under `userConfig` (`type`, `title`, `description`; `sensitive: true` for keys and tokens; `required: true` or `default: ""`) and referenced from `env` as `"KEY": "${user_config.<option>}"` — mirror the `user_config` block in `manifest.json`. Never write `"KEY": ""` into `env`

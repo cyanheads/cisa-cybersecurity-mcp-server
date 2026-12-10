@@ -1,6 +1,6 @@
 /**
  * @fileoverview The static reference blocks `cisa_list_reference` serves — the
- * vocabulary every other tool on this surface takes as input. Pure data: no
+ * field definitions and enumerated values for the other tools. Pure data: no
  * network call, no service dependency, so the tool stays callable while another
  * tool is failing and can be the routing target of every recovery hint.
  * @module reference/tables
@@ -97,7 +97,7 @@ export const REFERENCE_BLOCKS: Record<ReferenceTopic, ReferenceBlock> = {
   kev_fields: {
     title: 'KEV catalog record fields',
     summary:
-      "Every field a KEV entry carries and the value domain each one takes. Vendor and product are CISA's own free-text labels, not CPE names — match them as substrings rather than guessing an exact value.",
+      "Definitions for KEV catalog fields and the values of enumerated fields. Vendor and product filters match substrings of CISA's published labels. Search with cisa_search_kev for suggestions from the current snapshot.",
     entries: [
       {
         key: 'cveID',
@@ -278,7 +278,7 @@ export const REFERENCE_BLOCKS: Record<ReferenceTopic, ReferenceBlock> = {
   sources: {
     title: 'Live data sources',
     summary:
-      'What this server currently holds, read from in-process state with no network call. Use it to check when the KEV snapshot was verified and whether the ICS advisory index is readable or has partial coverage.',
+      'What this server currently holds, read from in-process state with no network call. Use it when another tool fails to check KEV verification and whether the ICS advisory index is still on its first seed, readable, or has partial coverage.',
     entries: [
       {
         key: 'kev',

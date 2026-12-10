@@ -135,6 +135,10 @@ export function normalizeText(value: string): string {
   return foldText(value).replace(/[^a-z0-9\s]/g, ' ');
 }
 
+function normalizedTokens(value: string): string[] {
+  return normalizeText(value).split(/\s+/).filter(Boolean);
+}
+
 /** A `nameContains` query as matching reads it. */
 export interface NameQuery {
   /**
@@ -173,7 +177,7 @@ const LETTER_OR_DIGIT = /[\p{L}\p{N}]/u;
  */
 export function queryTokens(query: string): NameQuery {
   assertSearchTextLength(query, 'nameContains');
-  const tokens = normalizeText(query).split(/\s+/).filter(Boolean);
+  const tokens = normalizedTokens(query);
   if (tokens.length === 0) {
     throw validationError(
       'nameContains holds no searchable token — matching folds case and accents, spells letters such as ß and ø as ss and o, and keeps only the letters a-z and the digits 0-9, and none remain.',
@@ -349,6 +353,40 @@ export class KevCatalogService {
       alone,
       restoredByDropping,
     }));
+  }
+
+  /** Rank exact vendor or product labels for a zero-hit filter, using the other filters' intersection when it has entries. */
+  suggestLabels(
+    field: 'vendorProject' | 'product',
+    value: string,
+    filters: KevSearchFilters,
+    snapshot: KevSnapshot,
+    asOf: string,
+  ): { scope: 'catalog' | 'filtered'; labels: Array<{ label: string; count: number }> } {
+    const wanted = new Set(normalizedTokens(value));
+    const others = this.predicates(filters, asOf).filter(([key]) => key !== field);
+    const filtered = others.length
+      ? snapshot.records.filter((record) => others.every(([, test]) => test(record)))
+      : [];
+    const scope = filtered.length > 0 ? 'filtered' : 'catalog';
+    if (wanted.size === 0) return { scope, labels: [] };
+
+    const counts = new Map<string, number>();
+    for (const record of scope === 'filtered' ? filtered : snapshot.records) {
+      const label = record[field];
+      counts.set(label, (counts.get(label) ?? 0) + 1);
+    }
+    const labels = [...counts]
+      .map(([label, count]) => {
+        const tokens = new Set(normalizedTokens(label));
+        const shared = tokens.intersection(wanted).size;
+        return { label, count, shared };
+      })
+      .filter(({ shared }) => shared > 0)
+      .sort(
+        (a, b) => b.shared - a.shared || b.count - a.count || a.label.localeCompare(b.label, 'en'),
+      );
+    return { scope, labels };
   }
 
   /** The most recently added entries — backs the `cisa://kev/{cveId}` resource listing. */

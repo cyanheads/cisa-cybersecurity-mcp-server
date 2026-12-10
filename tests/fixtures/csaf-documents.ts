@@ -292,7 +292,7 @@ export const REPUBLISHED_ADVISORY = {
  * other fixtures do not carry. The document spells the ID uppercase, as the
  * corpus does.
  */
-export function sparseAdvisoryAs(advisoryId: string, releaseDate: string): unknown {
+export function sparseAdvisoryAs(advisoryId: string, releaseDate: string): typeof SPARSE_ADVISORY {
   const doc = structuredClone(SPARSE_ADVISORY);
   doc.document.tracking.id = advisoryId;
   doc.document.tracking.initial_release_date = releaseDate;

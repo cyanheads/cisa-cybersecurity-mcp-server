@@ -49,7 +49,7 @@ const TimelineRowSchema = z
 export const listReferenceTool = tool('cisa_list_reference', {
   title: 'cisa_list_reference',
   description:
-    "Decode the vocabulary the other CISA tools take as input. Topics cover the BOD 26-04 remediation timeline table and what each tier means, the KEV record fields and their value domains, the SSVC decision points CISA publishes, the critical-infrastructure sector names as the advisory corpus spells them, advisory ID formats, CVSS severity bands, and the freshness of the data this server currently holds. Call this before constructing filters for cisa_search_kev or cisa_search_ics_advisories, and whenever another tool's recovery hint points here.",
+    "Look up field definitions and enumerated values used by the CISA tools. Topics cover the BOD 26-04 remediation timeline table and what each tier means, KEV record field definitions, the SSVC decision points CISA publishes, critical-infrastructure sector names as the advisory corpus spells them, advisory ID formats, CVSS severity bands, and data freshness. Call this before setting an enumerated search filter or when another tool's recovery hint points here. For suggestions from the current KEV catalog's free-text vendor and product labels, use cisa_search_kev.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 
   input: z.object({

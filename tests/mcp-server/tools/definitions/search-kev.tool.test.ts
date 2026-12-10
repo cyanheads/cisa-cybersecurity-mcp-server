@@ -84,9 +84,10 @@ describe('cisa_search_kev', () => {
       summaryNote: string;
     };
     expect(page).toMatchObject({ totalCount: 5, hasMore: true, shown: 2, cap: 2 });
-    expect(JSON.parse(Buffer.from(page.cursor, 'base64').toString())).toEqual({
+    expect(JSON.parse(Buffer.from(page.cursor, 'base64').toString())).toMatchObject({
       offset: 3,
       limit: 2,
+      scope: expect.any(String),
     });
     expect(page.results).toHaveLength(2);
     for (const record of page.results) {
@@ -264,31 +265,82 @@ describe('cisa_search_kev', () => {
     expect(contentText(padded)).toBe(contentText(generated));
   });
 
+  it('rejects changed cursor filters and sort on both result surfaces', async () => {
+    await loadCatalog();
+    const first = await runToolContract(searchKevTool, { ransomware: false, limit: 1 });
+    const { cursor } = z.object({ cursor: z.string() }).parse(first.structuredContent);
+    const recovery =
+      'Omit cursor to restart from the first page, or use the cursor with the same filters and sort.';
+    for (const query of [
+      {},
+      { ransomware: true },
+      { ransomware: false, sortBy: 'dueDate' },
+      { ransomware: false, order: 'asc' },
+    ] as const) {
+      const result = await runToolContract(searchKevTool, { ...query, cursor });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.InvalidParams,
+          data: { reason: 'invalid_cursor', recovery: { hint: recovery } },
+        },
+      });
+      expect(contentText(result)).toContain(recovery);
+      expect(JSON.stringify(result)).not.toContain(cursor);
+    }
+  });
+
+  it('continues equivalent normalized KEV filters with the current output detail', async () => {
+    await loadCatalog();
+    const first = await runToolContract(searchKevTool, {
+      cwe: 'cwe-20',
+      cveIdPrefix: ' cve-2026 ',
+      nameContains: 'remote vulnerability',
+      detail: 'summary',
+      limit: 1,
+    });
+    const { cursor } = z.object({ cursor: z.string() }).parse(first.structuredContent);
+    const second = await runToolContract(searchKevTool, {
+      cwe: ' CWE-20 ',
+      cveIdPrefix: 'CVE-2026',
+      nameContains: ' Vulnerability, Rémote remote ',
+      sortBy: 'dateAdded',
+      order: 'desc',
+      cursor,
+    });
+    expect(second.structuredContent).toMatchObject({
+      results: [{ cveId: 'CVE-2026-00005', requiredAction: 'Apply mitigations per BOD 26-04.' }],
+      hasMore: false,
+      totalCount: 2,
+    });
+    expect(contentText(second)).toContain('Apply mitigations per BOD 26-04.');
+  });
+
   it.each([
     { offset: 1.5, limit: 1 },
     { offset: 1, limit: 1.5 },
     { offset: Number.MAX_SAFE_INTEGER + 1, limit: 1 },
     { offset: 1, limit: Number.MAX_SAFE_INTEGER + 1 },
-  ])('rejects an unsafe cursor state with offset $offset and limit $limit', async (state) => {
+    { offset: 1, limit: 1, scope: null },
+  ])('rejects a malformed cursor state %j', async (state) => {
     await loadCatalog();
     const cursor = Buffer.from(JSON.stringify(state)).toString('base64');
     const result = await runToolContract(searchKevTool, { cursor, limit: 1 });
     const recovery =
-      'Omit cursor to start from the first page, or pass the next-page cursor from the previous response unchanged.';
+      'Omit cursor to restart from the first page, or use the cursor with the same filters and sort.';
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({
       error: {
         code: JsonRpcErrorCode.InvalidParams,
         data: {
-          cursor: cursor.length > 50 ? `${cursor.slice(0, 50)}...` : cursor,
           reason: 'invalid_cursor',
           recovery: { hint: recovery },
         },
       },
     });
-    expect(contentText(result)).toContain(
-      'Recovery: Omit `cursor` to start from the first page, or pass the next-page `cursor` from the previous response unchanged.',
-    );
+    expect(contentText(result)).toContain(recovery);
+    expect(result.structuredContent).not.toHaveProperty('error.data.cursor');
+    expect(contentText(result)).not.toContain(cursor);
   });
 
   it('uses the current limit rather than the cursor page size', async () => {
@@ -445,12 +497,88 @@ describe('cisa_search_kev', () => {
   }, 20000);
 
   describe('zero-hit notice fragments', () => {
-    it('vendorProject/product set: routes to kev_fields and nameContains', async () => {
+    it('ranks exact vendor labels by distinct shared tokens, scope count, then label', async () => {
+      await loadCatalog(
+        ['Acme Maple Maple', 'Acmecorp', 'Blue Acme', 'Ácme-Maple', 'Zebra Maple'].map(
+          (vendorProject, index) => ({
+            ...KEV_RECORDS[0],
+            cveID: `CVE-2026-0010${index}`,
+            vendorProject,
+          }),
+        ),
+      );
+      const result = await runToolContract(searchKevTool, { vendorProject: 'Ácme Maple extra' });
+      const expected =
+        'Catalog-wide vendorProject suggestions (entries per label): "Acme Maple Maple" (1), "Ácme-Maple" (1), "Acme Corp" (2), "Blue Acme" (1), "Zebra Maple" (1).';
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 0,
+        results: [],
+        hasMore: false,
+        notice: expect.stringContaining(expected),
+      });
+      expect(contentText(result)).toContain(expected);
+    });
+
+    it('counts products against the intersection of all remaining filters', async () => {
       await loadCatalog();
-      const ctx = createMockContext({ errors: searchKevTool.errors });
-      const input = searchKevTool.input.parse({ vendorProject: 'nonexistent-vendor' });
-      await searchKevTool.handler(input, ctx);
-      expect(getEnrichment(ctx).notice).toContain('kev_fields');
+      const result = await runToolContract(searchKevTool, {
+        vendorProject: 'acme',
+        product: 'Gadget Widget Server',
+        cwe: 'CWE-20',
+      });
+      const expected = 'Filtered product suggestions (entries per label): "Widget Pro" (1).';
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 0,
+        notice: expect.stringContaining(expected),
+      });
+      expect(contentText(result)).toContain(expected);
+      expect(contentText(result)).toContain('Dropping product restores 1 entry.');
+    });
+
+    it('falls back to catalog-wide suggestions independently for both unknown labels', async () => {
+      await loadCatalog();
+      const result = await runToolContract(searchKevTool, {
+        vendorProject: 'acme enterprise',
+        product: 'gadget deluxe',
+      });
+      for (const expected of [
+        'Catalog-wide vendorProject suggestions (entries per label): "Acme Corp" (2).',
+        'Catalog-wide product suggestions (entries per label): "Gadget" (1).',
+      ]) {
+        expect(result.structuredContent).toHaveProperty(
+          'notice',
+          expect.stringContaining(expected),
+        );
+        expect(contentText(result)).toContain(expected);
+      }
+    });
+
+    it.each(['--', '漏洞', 'nonexistent-vendor'])(
+      'offers nameContains when %j shares no whole token with a published label',
+      async (vendorProject) => {
+        await loadCatalog();
+        const result = await runToolContract(searchKevTool, { vendorProject });
+        const expected =
+          'No vendorProject label shares a whole token across the catalog. Drop vendorProject and try nameContains.';
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({
+          totalCount: 0,
+          notice: expect.stringContaining(expected),
+        });
+        expect(contentText(result)).toContain(expected);
+      },
+    );
+
+    it('keeps suggestions scoped when the remaining filters match but their labels share no token', async () => {
+      await loadCatalog();
+      const result = await runToolContract(searchKevTool, {
+        vendorProject: 'OldVendor',
+        product: 'gadget deluxe',
+      });
+      const expected =
+        'No product label shares a whole token among entries matching the other filters. Drop product and try nameContains.';
+      expect(result.structuredContent).toHaveProperty('notice', expect.stringContaining(expected));
+      expect(contentText(result)).toContain(expected);
     });
 
     it('cwe matching nothing: explains the empty-cwes exclusion with figures from the loaded snapshot', async () => {
@@ -616,16 +744,16 @@ describe('cisa_search_kev', () => {
       expect(contentText(result)).toContain(notice);
     });
 
-    it('names two unmatched label filters in the plural', async () => {
+    it('names both unmatched label filters and gives guidance for each', async () => {
       await loadCatalog();
       const ctx = createMockContext({ errors: searchKevTool.errors });
       const input = searchKevTool.input.parse({ vendorProject: 'zzzz', product: 'qqqq' });
       await searchKevTool.handler(input, ctx);
       const notice = getEnrichment(ctx).notice as string;
-      expect(notice).toContain(
-        'vendorProject=zzzz and product=qqqq each match no entry on their own.',
-      );
-      expect(notice).toContain('or drop the filters and match on nameContains instead.');
+      expect(notice).toContain('vendorProject=zzzz matches no entry on its own.');
+      expect(notice).toContain('Drop vendorProject and try nameContains.');
+      expect(notice).toContain('product=qqqq matches no entry on its own.');
+      expect(notice).toContain('Drop product and try nameContains.');
       expect(notice).not.toContain('Dropping');
     });
 

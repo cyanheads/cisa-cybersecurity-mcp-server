@@ -699,6 +699,27 @@ export function normalizeAdvisory(raw: unknown, sourcePath: string): NormalizedA
   };
 }
 
+/** Project the narrative passages searchable by q, from a normalized advisory. */
+export function advisoryNarrativeText({
+  summary,
+  vulnerabilities,
+}: {
+  summary: { summaryText?: string | undefined };
+  vulnerabilities: ReadonlyArray<{
+    cweName?: string | undefined;
+    notes: ReadonlyArray<Pick<AdvisoryNote, 'category' | 'text'>>;
+  }>;
+}): string {
+  const passages = summary.summaryText ? [summary.summaryText] : [];
+  for (const { notes, cweName } of vulnerabilities) {
+    if (cweName) passages.push(cweName);
+    for (const { category, text } of notes) {
+      if (category === 'summary' || category === 'description') passages.push(text);
+    }
+  }
+  return passages.join(' | ');
+}
+
 /** Project a normalized advisory into the flat mirror row. */
 export function toMirrorRow(doc: NormalizedAdvisory, sourcePath: string): MirrorRow {
   const maxCvss = computeMaxCvss(doc.vulnerabilities);
@@ -722,6 +743,7 @@ export function toMirrorRow(doc: NormalizedAdvisory, sourcePath: string): Mirror
     productsText: productNames.join(' | '),
     vendorAdvisoriesText: originatingReferences.map(({ summary }) => summary ?? '').join(' | '),
     vendorAdvisories: originatingReferences.length ? JSON.stringify(originatingReferences) : null,
+    narrativeText: advisoryNarrativeText(doc),
     vendorCount: doc.products.vendorCount,
     productCount: doc.products.productCount,
     cveCount: cves.length,
@@ -858,7 +880,7 @@ export function toSubstringGlob(value: string): string {
         .filter((form) => form.length === char.length)
         .map(lowerAscii),
     );
-    if (forms.size > 1) pattern += `[${[...forms].join('')}]`;
+    if (forms.size > 1) pattern += `[${[...forms].sort().join('')}]`;
     else pattern += GLOB_SYNTAX.has(char) ? `[${char}]` : lowerAscii(char);
   }
   return `*${pattern}*`;

@@ -7,7 +7,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { decodeCursor, encodeCursor } from '@cyanheads/mcp-ts-core/utils';
+import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import {
   applyReadLimit,
   READ_INPUT_HARD_CEILING,
@@ -23,6 +23,7 @@ import {
   toKevRecordOutput,
   toKevRecordSummary,
 } from '@/mcp-server/schemas/kev-record.js';
+import { searchCursor } from '@/mcp-server/search-cursor.js';
 import {
   getKevCatalog,
   type KevFilterCount,
@@ -30,14 +31,14 @@ import {
   type KevSearchFilters,
   queryTokens,
 } from '@/services/kev-catalog/kev-catalog-service.js';
-import type { KevRecord } from '@/services/kev-catalog/types.js';
+import type { KevRecord, KevSnapshot } from '@/services/kev-catalog/types.js';
 
 const MAX_PAGE_SIZE = READ_INPUT_LIMITS.cisa_search_kev.cap;
 
 export const searchKevTool = tool('cisa_search_kev', {
   title: 'cisa_search_kev',
   description:
-    'Search the CISA Known Exploited Vulnerabilities catalog across every entry in the cached snapshot. Filter by vendor or product using CISA\'s own labels, by name substring, by CWE, by the date an entry was added, by due date, by overdue status, by ransomware linkage, by the three-day forensic-triage tier, or by which binding operational directive the entry cites. Results are paged and sortable by due date or date added. Use detail "summary" to list and triage entries. Vendor and product are CISA\'s free-text labels — call cisa_list_reference for the field vocabulary. The catalog records additions and carries no per-record modified timestamp, so dateAddedFrom finds newly added entries while due-date revisions cannot be detected from the feed.',
+    'Search the CISA Known Exploited Vulnerabilities catalog across every entry in the cached snapshot. Filter by vendor or product using CISA\'s own labels, by name substring, by CWE, by the date an entry was added, by due date, by overdue status, by ransomware linkage, by the three-day forensic-triage tier, or by which binding operational directive the entry cites. Results are paged and sortable by due date or date added. Use detail "summary" to list and triage entries. If a vendor or product filter matches no entry on its own, look for current label suggestions in the notice. The catalog records additions and carries no per-record modified timestamp, so dateAddedFrom finds newly added entries while due-date revisions cannot be detected from the feed.',
   annotations: { readOnlyHint: true, idempotentHint: true },
 
   input: z.object({
@@ -124,7 +125,9 @@ export const searchKevTool = tool('cisa_search_kev', {
     cursor: z
       .string()
       .optional()
-      .describe('Opaque pagination cursor from a previous call. Omit for the first page.'),
+      .describe(
+        'Opaque continuation from a previous call with the same filters and sort. Omit for the first page.',
+      ),
   }),
 
   output: z.object({
@@ -195,6 +198,13 @@ export const searchKevTool = tool('cisa_search_kev', {
 
   errors: [
     {
+      reason: 'invalid_cursor',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'The cursor is malformed or belongs to a different tool, filter set, or sort.',
+      recovery:
+        'Omit cursor to restart from the first page, or use the cursor with the same filters and sort.',
+    },
+    {
       reason: 'read_limit_exceeded',
       code: JsonRpcErrorCode.ValidationError,
       when: 'limit exceeds the per-call cap and input clamping is disabled.',
@@ -230,7 +240,6 @@ export const searchKevTool = tool('cisa_search_kev', {
 
   async handler(input, ctx) {
     const limit = applyReadLimit('cisa_search_kev', input.limit, ctx);
-    const offset = input.cursor ? decodeCursor(input.cursor, ctx).offset : 0;
     if (input.dateAddedFrom && input.dateAddedTo && input.dateAddedFrom > input.dateAddedTo) {
       throw ctx.fail(
         'invalid_date_range',
@@ -244,7 +253,6 @@ export const searchKevTool = tool('cisa_search_kev', {
       );
     }
 
-    const catalog = getKevCatalog();
     const filters: KevSearchFilters = {
       vendorProject: input.vendorProject,
       product: input.product,
@@ -261,19 +269,27 @@ export const searchKevTool = tool('cisa_search_kev', {
       directive: input.directive,
     };
 
+    const nameQuery =
+      filters.nameContains === undefined ? undefined : queryTokens(filters.nameContains);
+    const pagination = searchCursor('cisa_search_kev', {
+      ...filters,
+      vendorProject: filters.vendorProject?.toLowerCase(),
+      product: filters.product?.toLowerCase(),
+      nameContains: nameQuery && [...new Set(nameQuery.tokens)].sort(),
+      sortBy: input.sortBy,
+      order: input.order,
+    });
+    const offset = pagination.offset(input.cursor, () => {
+      throw ctx.fail('invalid_cursor', 'The pagination cursor is invalid for this search.');
+    });
+    const catalog = getKevCatalog();
     const { snapshot, kevFreshness } = await catalog.view(ctx);
     const asOf = catalog.asOf();
     const matched = await catalog.search(filters, input.sortBy, input.order, ctx, snapshot);
     const items = matched.slice(offset, offset + limit);
-    const page = {
-      items,
-      nextCursor:
-        offset + limit < matched.length
-          ? encodeCursor({ offset: offset + limit, limit })
-          : undefined,
-    };
+    const hasMore = offset + limit < matched.length;
 
-    ctx.log.info('Searched the KEV catalog', { matched: matched.length, shown: page.items.length });
+    ctx.log.info('Searched the KEV catalog', { matched: matched.length, shown: items.length });
 
     const applied: Record<string, string> = {};
     for (const [key, value] of Object.entries(filters)) {
@@ -310,8 +326,8 @@ export const searchKevTool = tool('cisa_search_kev', {
     /* `notice` is last-wins across enrich calls, `truncated()` included, so every
      * notice source is collected here and written once. */
     const notices: string[] = [];
-    if (filters.nameContains) {
-      const { tokens, dropped } = queryTokens(filters.nameContains);
+    if (nameQuery) {
+      const { tokens, dropped } = nameQuery;
       if (dropped.length > 0) {
         notices.push(
           `nameContains dropped the characters of ${dropped.map((word) => `"${word}"`).join(', ')} outside the letters a-z and the digits 0-9 — matching folds case and accents and keeps only those, so the dropped characters can never match. Searched for: ${tokens.join(' ')}.`,
@@ -320,11 +336,11 @@ export const searchKevTool = tool('cisa_search_kev', {
     }
     if (matched.length === 0) {
       const counts = await catalog.filterCounts(filters, ctx, snapshot);
-      notices.push(zeroHitNotice(filters, counts, snapshot.records, asOf));
+      notices.push(zeroHitNotice(filters, counts, snapshot, asOf));
     }
 
-    if (page.items.length >= limit && page.nextCursor) {
-      const shown = page.items.length;
+    if (hasMore) {
+      const shown = items.length;
       const guidance = [
         `Results capped at ${limit}; showing ${shown}. Follow the cursor for more entries.`,
       ];
@@ -342,9 +358,9 @@ export const searchKevTool = tool('cisa_search_kev', {
 
     const project = input.detail === 'summary' ? toKevRecordSummary : toKevRecordOutput;
     return {
-      results: page.items.map((record) => project(record, asOf)),
-      ...(page.nextCursor ? { cursor: page.nextCursor } : {}),
-      hasMore: page.nextCursor !== undefined,
+      results: items.map((record) => project(record, asOf)),
+      ...(hasMore ? { cursor: pagination.next(offset + limit, limit) } : {}),
+      hasMore,
     };
   },
 
@@ -385,7 +401,7 @@ function directiveWindow(
 
 /**
  * Explain a zero-hit search from the per-filter counts. A filter that matches no
- * entry on its own is named — with the free-text-label or empty-cwes fragment for
+ * entry on its own is named — with label suggestions or empty-cwes guidance for
  * vendor/product and cwe — and, when it is the only one, so is what dropping it
  * restores, which is nothing when the other filters also miss together. When
  * every filter matches on its own, the combination is the miss: each filter
@@ -395,17 +411,24 @@ function directiveWindow(
 function zeroHitNotice(
   filters: KevSearchFilters,
   counts: KevFilterCount[],
-  records: KevRecord[],
+  snapshot: KevSnapshot,
   asOf: string,
 ): string {
+  const { records } = snapshot;
   const fragments: string[] = [];
   const unmatchedCounts = counts.filter((count) => count.alone === 0);
   const unmatched = unmatchedCounts.map((count) => count.filter);
 
-  const labels = unmatched.filter((key) => key === 'vendorProject' || key === 'product');
-  if (labels.length > 0) {
+  for (const key of unmatched) {
+    if (key !== 'vendorProject' && key !== 'product') continue;
+    const value = filters[key];
+    if (value === undefined) continue;
+    const { scope, labels } = getKevCatalog().suggestLabels(key, value, filters, snapshot, asOf);
+    fragments.push(`${key}=${escapeMarkdownInline(value)} matches no entry on its own.`);
     fragments.push(
-      `${labels.map((key) => setAs(filters, key)).join(' and ')} ${labels.length === 1 ? 'matches no entry on its own' : 'each match no entry on their own'}. Vendor and product are CISA's own free-text labels, not CPE names — call cisa_list_reference with topic kev_fields for the value domain, or drop the ${labels.length === 1 ? 'filter' : 'filters'} and match on nameContains instead.`,
+      labels.length
+        ? `${scope === 'filtered' ? 'Filtered' : 'Catalog-wide'} ${key} suggestions (entries per label): ${labels.map(({ label, count }) => `"${escapeMarkdownInline(label)}" (${formatCount(count)})`).join(', ')}.`
+        : `No ${key} label shares a whole token ${scope === 'filtered' ? 'among entries matching the other filters' : 'across the catalog'}. Drop ${key} and try nameContains.`,
     );
   }
   if (unmatched.includes('cwe')) {

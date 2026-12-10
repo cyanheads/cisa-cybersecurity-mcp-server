@@ -25,6 +25,7 @@ import {
   defineMirror,
   type Mirror,
   type MirrorStore,
+  type SqliteHandle,
   type SqlValue,
   type SyncMode,
   type SyncResult,
@@ -35,6 +36,7 @@ import type { SeverityBand } from '@/reference/cvss.js';
 import type { SectorName } from '@/reference/sectors.js';
 import { assertSearchTextLength } from '@/services/search-text.js';
 import {
+  CWE_INGEST_CONTENT_VERSION,
   completeArchive,
   createCsafIngester,
   INGEST_CONTENT_VERSION,
@@ -52,6 +54,7 @@ import {
   ADVISORY_SECTORS_TABLE,
   advisoryStoreSpec,
 } from './schema.js';
+import { findSearchIdentifiers } from './search-identifiers.js';
 import {
   assertSyncLeaseOwner,
   claimSyncLease,
@@ -60,8 +63,10 @@ import {
   SYNC_LEASE_RENEW_MS,
 } from './sync-lease.js';
 import {
+  type AdvisoryCoverage,
   type AdvisoryFilterCount,
   type AdvisoryFilterKey,
+  type AdvisoryIdentifierRoute,
   type AdvisorySearchFilters,
   type AdvisorySearchPage,
   type AdvisorySearchResult,
@@ -78,14 +83,6 @@ const VENDOR_PREVIEW = 10;
 
 /** CVEs listed inline on a search result before only the count is reported. */
 const CVE_PREVIEW = 20;
-
-/** Coverage counts the search tool discloses when a sector or score filter is set. */
-export interface AdvisoryCoverage {
-  noCvss: number;
-  noSector: number;
-  total: number;
-  v2Only: number;
-}
 
 /** Columns the search projection reads. `document` is deliberately not among them. */
 const SEARCH_COLUMNS = [
@@ -221,6 +218,51 @@ interface FilterClause {
   sql: string;
 }
 
+/** Resolve the exact membership filter in caller order, with the scalar first. */
+export function requestedAdvisoryCves(
+  filters: Pick<AdvisorySearchFilters, 'cve' | 'cves'>,
+): string[] {
+  return [...new Set([...(filters.cve ? [filters.cve] : []), ...(filters.cves ?? [])])];
+}
+
+function exactMembershipCounts(
+  handle: SqliteHandle,
+  via: 'cve' | 'cwe',
+  ids: readonly string[],
+): Map<string, number> {
+  if (ids.length === 0) return new Map();
+  const table = via === 'cve' ? ADVISORY_CVES_TABLE : ADVISORY_CWES_TABLE;
+  const column = via === 'cve' ? 'cve' : 'cweId';
+  const rows = handle
+    .prepare<{ id: string; count: number }>(
+      `SELECT ${column} AS id, COUNT(*) AS count FROM ${table}
+       WHERE ${column} IN (SELECT value FROM json_each(?)) GROUP BY ${column}`,
+    )
+    .all(JSON.stringify(ids));
+  return new Map(rows.map(({ id, count }) => [id, count]));
+}
+
+function readIdentifierRoutes(
+  handle: SqliteHandle,
+  ids: AdvisoryIdentifierRoute[],
+  cveCounts: ReadonlyMap<string, number>,
+  cveCoverageIncomplete: boolean,
+  cweCoverageIncomplete: boolean,
+): AdvisoryIdentifierRoute[] {
+  const cweCounts = exactMembershipCounts(
+    handle,
+    'cwe',
+    ids.filter(({ via }) => via === 'cwe').map(({ id }) => id),
+  );
+  return ids.map((route) => {
+    if (route.via === 'cisa_get_advisory') return route;
+    const count = (route.via === 'cve' ? cveCounts : cweCounts).get(route.id);
+    if (count !== undefined) return { ...route, indexedCount: count };
+    const incomplete = route.via === 'cve' ? cveCoverageIncomplete : cweCoverageIncomplete;
+    return incomplete ? route : { ...route, indexedCount: 0 };
+  });
+}
+
 /**
  * Every applied filter as its own predicate, in a fixed order. `search()` ANDs
  * them; `filterCounts()` scores each one separately. Both build from this list,
@@ -232,6 +274,7 @@ interface FilterClause {
 function filterClauses(
   filters: AdvisorySearchFilters,
   kevCves: ReadonlySet<string> | undefined,
+  requested = requestedAdvisoryCves(filters),
 ): FilterClause[] {
   const clauses: FilterClause[] = [];
   const add = (filter: AdvisoryFilterKey, sql: string, param: SqlValue) => {
@@ -256,11 +299,12 @@ function filterClauses(
     assertSearchTextLength(filters.product, 'product');
     add('product', 'LOWER(a.productsText) GLOB ?', toSubstringGlob(filters.product));
   }
-  if (filters.cve) {
+  if (requested.length) {
+    const single = requested.length === 1 ? requested[0] : undefined;
     add(
-      'cve',
-      `a.advisoryId IN (SELECT advisoryId FROM ${ADVISORY_CVES_TABLE} WHERE cve = ?)`,
-      filters.cve,
+      filters.cves ? 'cves' : 'cve',
+      `a.advisoryId IN (SELECT advisoryId FROM ${ADVISORY_CVES_TABLE} WHERE cve ${single ? '= ?' : 'IN (SELECT value FROM json_each(?))'})`,
+      single ?? JSON.stringify(requested),
     );
   }
   if (filters.sector) {
@@ -311,7 +355,6 @@ function escapeLike(value: string): string {
 }
 
 export class CsafMirrorService {
-  /** The last coverage scan and its connection-local/cross-connection mutation token. */
   private coverage: { counts: AdvisoryCoverage; mutation: string } | undefined;
   private readonly shutdown = new AbortController();
   private readonly maintenance = new Set<Promise<SyncOutcome | undefined>>();
@@ -633,13 +676,16 @@ export class CsafMirrorService {
 
   /**
    * Corpus-wide coverage counts behind the sector- and score-filter disclosures,
-   * which would otherwise hardcode numbers that drift as the corpus grows. The
-   * memo uses `total_changes()` for this connection and `PRAGMA data_version`
-   * for commits by other connections. Partial applied pages therefore invalidate
-   * it even when successful-completion metadata has not advanced.
+   * which would otherwise hardcode numbers that drift as the corpus grows.
    */
   async coverageCounts(): Promise<AdvisoryCoverage> {
     const handle = await this.store.raw();
+    return handle.transaction(() => this.readCoverageCounts(handle));
+  }
+
+  private readCoverageCounts(handle: SqliteHandle): AdvisoryCoverage {
+    /* data_version follows the read transaction's snapshot. total_changes
+     * accounts for writes through this connection, which data_version ignores. */
     const version = handle.prepare<{ data_version: number }>('PRAGMA data_version').get();
     const changes = handle.prepare<{ changes: number }>('SELECT total_changes() AS changes').get();
     const mutation = `${version?.data_version}/${changes?.changes}`;
@@ -680,9 +726,11 @@ export class CsafMirrorService {
     filters: AdvisorySearchFilters,
     kevCves?: ReadonlySet<string>,
   ): Promise<AdvisoryFilterCount[]> {
-    const clauses = filterClauses(filters, kevCves);
+    return this.readFilterCounts(await this.store.raw(), filterClauses(filters, kevCves));
+  }
+
+  private readFilterCounts(handle: SqliteHandle, clauses: FilterClause[]): AdvisoryFilterCount[] {
     if (clauses.length === 0) return [];
-    const handle = await this.store.raw();
     const flags = clauses.map((clause, i) => `COALESCE((${clause.sql}), 0) AS f${i}`);
     const passed = clauses.map((_, i) => `f${i}`).join(' + ');
     const sums = clauses.flatMap((_, i) => [
@@ -719,8 +767,18 @@ export class CsafMirrorService {
     kevCves?: ReadonlySet<string>,
   ): Promise<AdvisorySearchPage> {
     const handle = await this.store.raw();
-    const clauses = filterClauses(filters, kevCves);
+    const requested = requestedAdvisoryCves(filters);
+    const identifiers = filters.q ? findSearchIdentifiers(filters.q) : [];
+    const clauses = filterClauses(filters, kevCves, requested);
+    const coverageNeeded = clauses.some(
+      ({ filter }) =>
+        filter === 'sector' ||
+        filter === 'severity' ||
+        filter === 'cvssMin' ||
+        filter === 'cvssMax',
+    );
     const useFts = clauses.some((clause) => clause.filter === 'q');
+    const needsIngestVersion = useFts || Boolean(filters.cwe);
     const where = clauses.map((clause) =>
       clause.filter === 'q' ? `${ADVISORIES_FTS} MATCH ?` : clause.sql,
     );
@@ -732,7 +790,7 @@ export class CsafMirrorService {
     const orderBy =
       filters.sortBy === 'relevance'
         ? /* bm25 is a distance, so "most relevant first" is ascending. */
-          `bm25(${ADVISORIES_FTS}) ${filters.order === 'asc' ? 'DESC' : 'ASC'}`
+          `bm25(${ADVISORIES_FTS}, 1, 1, 1, 1, 0.1) ${filters.order === 'asc' ? 'DESC' : 'ASC'}`
         : filters.sortBy === 'maxCvss'
           ? `a.maxCvss IS NULL, a.maxCvss ${direction}`
           : `a.${filters.sortBy} ${direction}`;
@@ -764,12 +822,40 @@ export class CsafMirrorService {
       );
 
       const total = totalRow?.n ?? 0;
-      const failedDocumentCount = total === 0 ? readFailedDocumentCount(handle) : 0;
+      const failedDocumentCount =
+        total === 0 || requested.length > 0 || identifiers.length > 0
+          ? readFailedDocumentCount(handle)
+          : 0;
+      const partial = failedDocumentCount > 0;
+      const ingestContentVersion = needsIngestVersion ? readIngestContentVersion(handle) : null;
+      const cveCounts = exactMembershipCounts(handle, 'cve', [
+        ...new Set([
+          ...requested,
+          ...identifiers.filter(({ via }) => via === 'cve').map(({ id }) => id),
+        ]),
+      ]);
       return {
         total,
-        ...(failedDocumentCount > 0 ? { failedDocumentCount } : {}),
+        ...(partial ? { failedDocumentCount } : {}),
+        ...(total === 0 ? { filterCounts: this.readFilterCounts(handle, clauses) } : {}),
+        ...(coverageNeeded ? { coverage: this.readCoverageCounts(handle) } : {}),
+        ...(needsIngestVersion ? { ingestContentVersion } : {}),
+        ...(identifiers.length > 0
+          ? {
+              identifierRoutes: readIdentifierRoutes(
+                handle,
+                identifiers,
+                cveCounts,
+                partial,
+                partial || (ingestContentVersion ?? 0) < CWE_INGEST_CONTENT_VERSION,
+              ),
+            }
+          : {}),
+        ...(requested.length > 0 && !partial
+          ? { unmatchedCves: requested.filter((id) => !cveCounts.has(id)) }
+          : {}),
         items: rows.map((row) =>
-          this.toSearchResult(row, cveMap.get(row.advisoryId) ?? [], kevCves),
+          this.toSearchResult(row, cveMap.get(row.advisoryId) ?? [], kevCves, requested),
         ),
       };
     });
@@ -851,8 +937,10 @@ export class CsafMirrorService {
     row: SearchRow,
     cves: string[],
     kevCves: ReadonlySet<string> | undefined,
+    requested: readonly string[],
   ): AdvisorySearchResult {
     const version = row.maxCvssVersion ?? '';
+    const membership = requested.length > 0 ? new Set(cves) : undefined;
     return {
       advisoryId: row.advisoryId,
       title: row.title ?? '',
@@ -866,6 +954,7 @@ export class CsafMirrorService {
       cves: cves.slice(0, CVE_PREVIEW),
       cveCount: row.cveCount ?? 0,
       ...(kevCves ? { kevCves: cves.filter((cve) => kevCves.has(cve)) } : {}),
+      ...(membership ? { matchedCves: requested.filter((cve) => membership.has(cve)) } : {}),
       ...(row.maxCvss !== null && row.maxCvssSeverity
         ? {
             maxCvss: {

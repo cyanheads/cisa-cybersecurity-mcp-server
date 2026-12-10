@@ -4,7 +4,7 @@ description: Use cisa_* tools to triage vulnerability lists and trace ICS adviso
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
@@ -31,11 +31,11 @@ Use CISA evidence to prioritize an existing vulnerability inventory or investiga
 
 For scan triage, check the inventory's CVEs with cisa_check_cve_status, then use cisa_get_ssvc for the CVEs requiring a decision based on asset exposure. Keep inventory applicability, KEV membership, assigned due dates, and computed timelines as separate facts in the resulting priorities.
 
-For ICS applicability, discover advisory IDs with cisa_search_ics_advisories, read the relevant CVEs with cisa_get_advisory, then retrieve the product definitions named by their status and remediation entries. Follow relationship components before comparing an installed version. Report the matching status and scoped remediation together, or state the unresolved evidence that prevents a match.
+For ICS applicability, pass the inventory's CVE list to cisa_search_ics_advisories in `cves`. For each advisory, pass its `matchedCves` to cisa_get_advisory, then retrieve the product definitions named by the relevant status and remediation entries. Follow relationship components before comparing an installed version. Report the matching status and scoped remediation together, or state the unresolved evidence that prevents a match. Use `unmatchedCves` to identify IDs with no indexed advisory. A partial index can still supply positive matches, but leaves the remaining IDs unresolved.
 
 ## Workflows
 
-**Discover without narrowing away the evidence.** Use ordinary terms in ICS text search; Boolean and FTS operators are not a query language exposed by this server. Search alternate vendor spellings in separate calls and combine the findings by advisory ID. Use CVE membership to find an advisory covering a known vulnerability rather than treating a CVE string as product text. Use cisa_list_reference for sector and field vocabulary instead of guessing labels.
+**Discover without narrowing away the evidence.** Use ordinary component names in ICS text search. The server treats FTS operators as query text. A match in vulnerability notes identifies an advisory worth reading. Search alternate vendor spellings in separate calls and combine findings by advisory ID. Use `cve` or `cwe` for exact membership, and pass a CISA advisory ID to cisa_get_advisory. In KEV search, a vendor or product miss can suggest labels from CISA's catalog. Use cisa_list_reference for field definitions and sector vocabulary.
 
 **Read large advisories in hops.** Use the outline's section names and complete CVE list to request the evidence needed for the current question. Read selected vulnerability entries before requesting their referenced products; for relationship definitions, make the additional component lookup. Explicit selections return the selected content even when large, so request only the sections and identifiers needed for the question. Request the `notes` section for document-wide vendor guidance, then read the relevant CVE's remediations for product-specific actions.
 

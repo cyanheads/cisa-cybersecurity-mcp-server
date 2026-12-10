@@ -25,6 +25,7 @@ import { encodeCursor } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetServerConfig } from '@/config/server-config.js';
 import { searchIcsAdvisoriesTool } from '@/mcp-server/tools/definitions/search-ics-advisories.tool.js';
+import { searchKevTool } from '@/mcp-server/tools/definitions/search-kev.tool.js';
 import {
   getCsafMirror,
   initCsafMirror,
@@ -115,6 +116,163 @@ type Structured = {
 describe('cisa_search_ics_advisories', () => {
   let dir: string;
 
+  it('returns exact identifier routes for mixed text independent of other filters', async () => {
+    await seedMirror();
+    const result = await runToolContract(searchIcsAdvisoriesTool, {
+      q: '(cve-2026-12345), CVE-2026-12345 CWE-787 ICSA-16-231-01-0 icsma-26-260-07a XCVE-2026-12346 CWE-787x PREFIX_ICSA-16-231-01 SSA-457936',
+      vendor: 'Missing Vendor',
+    });
+    const notice = (result.structuredContent as Structured).notice ?? '';
+    expect(notice).toContain('CVE-2026-12345: use cve (1 indexed advisory)');
+    expect(notice).toMatch(/CWE-787: use cwe \(\d+ indexed advisor/);
+    expect(notice).toContain('ICSA-16-231-01-0: use cisa_get_advisory');
+    expect(notice).toContain('ICSMA-26-260-07A: use cisa_get_advisory');
+    expect(notice.match(/CVE-2026-12345: use/g)).toHaveLength(1);
+    expect(notice).not.toMatch(/2026-12346: use|SSA-457936: use|ICSA-16-231-01: use/);
+    expect(contentText(result)).toContain(notice);
+  });
+
+  it('uses full CVE membership and reports index-wide misses independently of the page', async () => {
+    await seedMirror([...BASE_ENTRIES, BIG_ENTRY]);
+    const query = {
+      cve: ' cve-2026-10035 ',
+      cves: ['CVE-2026-10001', 'CVE-2026-12345', 'CVE-2026-10035', 'CVE-2099-99999'],
+      limit: 1,
+    };
+    const first = await runToolContract(searchIcsAdvisoriesTool, query);
+    const { cursor } = z.object({ cursor: z.string() }).parse(first.structuredContent);
+    expect(first.structuredContent).toMatchObject({
+      totalCount: 2,
+      results: [{ advisoryId: 'ICSA-26-260-07', matchedCves: ['CVE-2026-12345'] }],
+      unmatchedCves: ['CVE-2099-99999'],
+    });
+    expect(contentText(first)).toContain('**Matched CVEs:** CVE-2026-12345');
+    expect(contentText(first)).toContain('**Unmatched CVEs:** CVE-2099-99999');
+    const second = await runToolContract(searchIcsAdvisoriesTool, { ...query, cursor });
+    expect(second.structuredContent).toMatchObject({
+      results: [
+        {
+          advisoryId: 'ICSA-26-001-01',
+          matchedCves: ['CVE-2026-10035', 'CVE-2026-10001'],
+        },
+      ],
+      unmatchedCves: ['CVE-2099-99999'],
+    });
+    const row = (second.structuredContent as Structured).results[0];
+    expect(row?.cves).not.toContain('CVE-2026-10035');
+    expect(contentText(second)).toContain('**Matched CVEs:** CVE-2026-10035, CVE-2026-10001');
+    const excluded = await runToolContract(searchIcsAdvisoriesTool, {
+      ...query,
+      vendor: 'missing',
+    });
+    expect(excluded.structuredContent).toMatchObject({
+      results: [],
+      unmatchedCves: ['CVE-2099-99999'],
+    });
+    const pastEnd = await runToolContract(searchIcsAdvisoriesTool, {
+      ...query,
+      cursor: encodeCursor({ offset: 10, limit: 1 }),
+    });
+    expect(pastEnd.structuredContent).toMatchObject({
+      results: [],
+      hasMore: false,
+      unmatchedCves: ['CVE-2099-99999'],
+    });
+    expect(contentText(pastEnd)).toContain('**Unmatched CVEs:** CVE-2099-99999');
+    const sameSet = await runToolContract(searchIcsAdvisoriesTool, {
+      ...query,
+      cve: 'CVE-2026-10001',
+      cves: ['CVE-2099-99999', 'CVE-2026-12345', 'CVE-2026-10035'],
+      cursor,
+    });
+    expect(sameSet.structuredContent).toMatchObject({
+      results: [{ matchedCves: ['CVE-2026-10001', 'CVE-2026-10035'] }],
+    });
+    const changedSet = await runToolContract(searchIcsAdvisoriesTool, {
+      ...query,
+      cves: ['CVE-2026-12345'],
+      cursor,
+    });
+    expect(changedSet.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_cursor' } },
+    });
+    expect(contentText(changedSet)).toContain('same filters and sort');
+  });
+
+  it('keeps positive CVE matches at the input cap even with partial index coverage', async () => {
+    await seedMirror([...BASE_ENTRIES, BIG_ENTRY]);
+    const handle = await getCsafMirror().mirrorInstance.raw();
+    handle
+      .prepare(
+        "INSERT OR REPLACE INTO mirror_meta (key, value) VALUES ('failed_document_count', '1')",
+      )
+      .run();
+    const cves = Array.from({ length: 1000 }, (_, index) => `CVE-2099-${10000 + index}`);
+    const result = await runToolContract(searchIcsAdvisoriesTool, {
+      cve: 'CVE-2026-10035',
+      cves,
+      limit: 1,
+    });
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 1,
+      results: [{ matchedCves: ['CVE-2026-10035'] }],
+      notice: expect.stringContaining('Unmatched CVEs are unknown with partial index coverage'),
+    });
+    expect(result.structuredContent).not.toHaveProperty('unmatchedCves');
+    expect(contentText(result)).toContain('**Matched CVEs:** CVE-2026-10035');
+    expect(contentText(result)).toContain('Unmatched CVEs are unknown with partial index coverage');
+    expect(contentText(result)).not.toContain('**Unmatched CVEs:**');
+    expect(searchIcsAdvisoriesTool.input.safeParse({ cves: 'CVE-2026-10035' }).success).toBe(false);
+    for (const invalid of [[], ['invalid'], [...cves, 'CVE-2099-00000']]) {
+      const response = await runToolContract(searchIcsAdvisoriesTool, { cves: invalid });
+      expect(response.isError).toBe(true);
+      expect(response.structuredContent).toHaveProperty('error');
+      expect(contentText(response)).toContain('cves');
+    }
+  });
+
+  it('reports positive exact counts on a text hit and distinguishes unverified misses', async () => {
+    const document = sparseAdvisoryAs('ICSA-26-001-01', '2026-01-01T00:00:00Z');
+    await seedMirror([
+      ...BASE_ENTRIES,
+      {
+        ...BIG_ENTRY,
+        data: JSON.stringify({
+          ...document,
+          document: {
+            ...document.document,
+            title: 'CVE-2026-12345 CVE-2099-99999 CWE-99999',
+          },
+        }),
+      },
+    ]);
+    const handle = await getCsafMirror().mirrorInstance.raw();
+    const query = { q: 'CVE-2026-12345 CVE-2099-99999 CWE-99999' };
+    const complete = await runToolContract(searchIcsAdvisoriesTool, query);
+    expect(complete.structuredContent).toMatchObject({ totalCount: 1 });
+    expect(contentText(complete)).toContain('CVE-2099-99999: use cve (0 indexed advisories)');
+    expect(contentText(complete)).toContain('CWE-99999: use cwe (0 indexed advisories)');
+    handle
+      .prepare(
+        "INSERT OR REPLACE INTO mirror_meta (key, value) VALUES ('ingest_content_version', '0')",
+      )
+      .run();
+    const old = await runToolContract(searchIcsAdvisoriesTool, query);
+    expect(contentText(old)).toContain('CVE-2099-99999: use cve (0 indexed advisories)');
+    expect(contentText(old)).toContain('CWE-99999: use cwe (coverage unknown)');
+    handle
+      .prepare(
+        "INSERT OR REPLACE INTO mirror_meta (key, value) VALUES ('failed_document_count', '1')",
+      )
+      .run();
+    const partial = await runToolContract(searchIcsAdvisoriesTool, query);
+    const notice = (partial.structuredContent as Structured).notice ?? '';
+    expect(notice).toContain('CVE-2026-12345: use cve (1 indexed advisory)');
+    expect(notice).toContain('CVE-2099-99999: use cve (coverage unknown)');
+    expect(notice).toContain('CWE-99999: use cwe (coverage unknown)');
+    expect(contentText(partial)).toContain(notice);
+  });
+
   it('accepts generated and padded integer cursors for the same page', async () => {
     await seedMirror();
     const first = await runToolContract(searchIcsAdvisoriesTool, { limit: 1 });
@@ -133,31 +291,99 @@ describe('cisa_search_ics_advisories', () => {
     expect(contentText(padded)).toBe(contentText(generated));
   });
 
+  it('rejects changed cursor filters and sort on both result surfaces', async () => {
+    await seedMirror();
+    const first = await runToolContract(searchIcsAdvisoriesTool, { limit: 1 });
+    const { cursor } = z.object({ cursor: z.string() }).parse(first.structuredContent);
+    const recovery =
+      'Omit cursor to restart from the first page, or use the cursor with the same filters and sort.';
+    for (const query of [
+      { vendor: 'siemens' },
+      { sortBy: 'published' },
+      { order: 'asc' },
+    ] as const) {
+      const result = await runToolContract(searchIcsAdvisoriesTool, { ...query, cursor });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.InvalidParams,
+          data: { reason: 'invalid_cursor', recovery: { hint: recovery } },
+        },
+      });
+      expect(contentText(result)).toContain(recovery);
+      expect(JSON.stringify(result)).not.toContain(cursor);
+    }
+  });
+
+  it('continues equivalent label and FTS filters with explicit default sort', async () => {
+    const secondAdvisory = structuredClone(FULL_ADVISORY);
+    secondAdvisory.document.tracking.id = 'ICSA-26-260-08';
+    await seedMirror([
+      ...BASE_ENTRIES,
+      {
+        name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-260-08.json',
+        data: JSON.stringify(secondAdvisory),
+      },
+    ]);
+    const first = await runToolContract(searchIcsAdvisoriesTool, {
+      vendor: ' Acme ',
+      q: 'acme',
+      limit: 1,
+    });
+    const { cursor } = z.object({ cursor: z.string() }).parse(first.structuredContent);
+    const second = await runToolContract(searchIcsAdvisoriesTool, {
+      vendor: 'aCME',
+      q: ' "acme"  -- ',
+      sortBy: 'revised',
+      order: 'desc',
+      cursor,
+    });
+    expect(second.structuredContent).toMatchObject({
+      results: [{ advisoryId: 'ICSA-26-260-08' }],
+      hasMore: false,
+      totalCount: 2,
+    });
+    expect(contentText(second)).toContain('ICSA-26-260-08');
+  });
+
+  it('rejects a cursor issued by KEV before opening the ICS index', async () => {
+    await loadKev();
+    const first = await runToolContract(searchKevTool, { limit: 1 });
+    const { cursor } = z.object({ cursor: z.string() }).parse(first.structuredContent);
+    const availability = vi.spyOn(getCsafMirror(), 'availability');
+    const second = await runToolContract(searchIcsAdvisoriesTool, { cursor });
+    expect(availability).not.toHaveBeenCalled();
+    expect(second.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_cursor' } },
+    });
+    expect(contentText(second)).toContain('same filters and sort');
+  });
+
   it.each([
     { offset: 1.5, limit: 1 },
     { offset: 1, limit: 1.5 },
     { offset: Number.MAX_SAFE_INTEGER + 1, limit: 1 },
     { offset: 1, limit: Number.MAX_SAFE_INTEGER + 1 },
-  ])('rejects an unsafe cursor state with offset $offset and limit $limit', async (state) => {
+    { offset: 1, limit: 1, scope: null },
+  ])('rejects a malformed cursor state %j', async (state) => {
     await seedMirror();
     const cursor = Buffer.from(JSON.stringify(state)).toString('base64');
     const result = await runToolContract(searchIcsAdvisoriesTool, { cursor, limit: 1 });
     const recovery =
-      'Omit cursor to start from the first page, or pass the next-page cursor from the previous response unchanged.';
+      'Omit cursor to restart from the first page, or use the cursor with the same filters and sort.';
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toMatchObject({
       error: {
         code: JsonRpcErrorCode.InvalidParams,
         data: {
-          cursor: cursor.length > 50 ? `${cursor.slice(0, 50)}...` : cursor,
           reason: 'invalid_cursor',
           recovery: { hint: recovery },
         },
       },
     });
-    expect(contentText(result)).toContain(
-      'Recovery: Omit `cursor` to start from the first page, or pass the next-page `cursor` from the previous response unchanged.',
-    );
+    expect(contentText(result)).toContain(recovery);
+    expect(result.structuredContent).not.toHaveProperty('error.data.cursor');
+    expect(contentText(result)).not.toContain(cursor);
   });
   it.each([
     ['vendor', 'aCmE iNdUsTrIeS'],
@@ -268,17 +494,125 @@ UPDATE mirror_meta SET value = '3' WHERE key = 'ingest_content_version';
     expect((existing.structuredContent as Structured).results).toHaveLength(1);
   });
 
+  it('searches narrative fields with lower relevance weight than the title', async () => {
+    const raw = {
+      ...FULL_ADVISORY,
+      document: {
+        ...FULL_ADVISORY.document,
+        notes: [{ category: 'summary', text: 'DocSummaryMarker' }],
+      },
+      vulnerabilities: [
+        ...FULL_ADVISORY.vulnerabilities,
+        {
+          cve: 'CVE-2026-56789',
+          title: 'VulnTitleMarker',
+          cwe: { id: 'CWE-20', name: 'CweNameMarker' },
+          notes: [
+            { category: 'summary', text: 'VulnSummaryMarker' },
+            { category: 'description', text: 'VulnDescriptionMarker' },
+            { category: 'details', text: 'VulnDetailsMarker' },
+          ],
+        },
+      ],
+    };
+    // Equal unweighted scores would favor the lower advisory ID.
+    const titleHit = sparseAdvisoryAs('ICSA-26-001-02', '2026-09-01T00:00:00Z');
+    const narrativeHit = sparseAdvisoryAs('ICSA-26-001-01', '2026-09-02T00:00:00Z');
+    await seedMirror([
+      { ...BASE_ENTRIES[0]!, data: JSON.stringify(raw) },
+      {
+        name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-001-02.json',
+        data: JSON.stringify({
+          ...titleHit,
+          document: {
+            ...titleHit.document,
+            title: 'RankingMarker',
+            notes: [{ category: 'summary', text: 'Filler' }],
+          },
+        }),
+      },
+      {
+        name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-001-01.json',
+        data: JSON.stringify({
+          ...narrativeHit,
+          document: {
+            ...narrativeHit.document,
+            title: 'Filler',
+            notes: [{ category: 'summary', text: 'RankingMarker' }],
+          },
+        }),
+      },
+    ]);
+
+    for (const q of [
+      'DocSummaryMarker',
+      'CweNameMarker',
+      'VulnDescriptionMarker',
+      'VulnSummaryMarker',
+    ]) {
+      const result = await runToolContract(searchIcsAdvisoriesTool, { q });
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 1,
+        results: [{ advisoryId: 'ICSA-26-260-07' }],
+      });
+      expect(contentText(result)).toContain('ICSA-26-260-07');
+    }
+    for (const q of ['VulnTitleMarker', 'VulnDetailsMarker']) {
+      const result = await runToolContract(searchIcsAdvisoriesTool, { q });
+      expect(result.structuredContent).toMatchObject({ totalCount: 0, results: [] });
+      expect(contentText(result)).toContain(q);
+    }
+    const q = 'RankingMarker';
+    const ranked = await runToolContract(searchIcsAdvisoriesTool, {
+      q,
+      sortBy: 'relevance',
+      limit: 1,
+    });
+    expect(ranked.structuredContent).toMatchObject({
+      totalCount: 2,
+      results: [{ advisoryId: 'ICSA-26-001-02' }],
+      hasMore: true,
+    });
+    expect(contentText(ranked)).toContain('ICSA-26-001-02');
+    const { cursor } = z.object({ cursor: z.string() }).parse(ranked.structuredContent);
+    const next = await runToolContract(searchIcsAdvisoriesTool, {
+      q,
+      sortBy: 'relevance',
+      limit: 1,
+      cursor,
+    });
+    expect(next.structuredContent).toMatchObject({
+      totalCount: 2,
+      results: [{ advisoryId: 'ICSA-26-001-01' }],
+      hasMore: false,
+    });
+    expect(contentText(next)).toContain('ICSA-26-001-01');
+    const pastEnd = await runToolContract(searchIcsAdvisoriesTool, {
+      q,
+      sortBy: 'relevance',
+      cursor: encodeCursor({ offset: 3, limit: 1 }),
+      limit: 1,
+    });
+    expect(pastEnd.structuredContent).toMatchObject({ totalCount: 2, results: [], hasMore: false });
+    expect(contentText(pastEnd)).toContain('RankingMarker');
+  });
+
   it('applies the 50-item cap through the real index and preserves continuation', async () => {
     const entries = Array.from({ length: 55 }, (_, index) => {
       const id = `ICSA-26-001-${String(index + 1).padStart(2, '0')}`;
       return {
         name: `CSAF-develop/csaf_files/OT/white/2026/${id.toLowerCase()}.json`,
-        data: JSON.stringify(sparseAdvisoryAs(id, '2026-09-01T00:00:00Z')),
+        data: JSON.stringify({
+          ...sparseAdvisoryAs(id, '2026-09-01T00:00:00Z'),
+          vulnerabilities: [
+            { cve: 'CVE-2026-12345', notes: [{ category: 'summary', text: 'CapMarker' }] },
+          ],
+        }),
       };
     });
     await seedMirror(entries);
     await loadKev();
-    const result = await runToolContract(searchIcsAdvisoriesTool, { limit: 51 });
+    const result = await runToolContract(searchIcsAdvisoriesTool, { q: 'CapMarker', limit: 51 });
     const structured = result.structuredContent as { results: unknown[]; cursor: string };
     expect(structured.results).toHaveLength(50);
     for (const [args, notice] of [
@@ -292,7 +626,7 @@ UPDATE mirror_meta SET value = '3' WHERE key = 'ingest_content_version';
         'Results capped at 50; showing 50. Follow the cursor for more advisories. Requested limit 51; applied 50.',
       ],
     ] as const) {
-      const result = await runToolContract(searchIcsAdvisoriesTool, args);
+      const result = await runToolContract(searchIcsAdvisoriesTool, { ...args, q: 'CapMarker' });
       expect(result.structuredContent).toMatchObject({ notice });
       expect(contentText(result)).toContain(notice);
     }
@@ -308,6 +642,7 @@ UPDATE mirror_meta SET value = '3' WHERE key = 'ingest_content_version';
     ])
       expect(surface).toContain('Requested limit 51; applied 50');
     const last = await runToolContract(searchIcsAdvisoriesTool, {
+      q: 'CapMarker',
       limit: 51,
       cursor: structured.cursor,
     });
@@ -415,12 +750,12 @@ UPDATE mirror_meta SET value = '3' WHERE key = 'ingest_content_version';
     });
 
     it('prints the coverage counts it reads from the index thousands-grouped, on both surfaces', async () => {
-      vi.spyOn(getCsafMirror(), 'coverageCounts').mockResolvedValue({
-        total: 3937,
-        noSector: 729,
-        v2Only: 1392,
-        noCvss: 3,
-      });
+      const service = getCsafMirror();
+      const search = service.search.bind(service);
+      vi.spyOn(service, 'search').mockImplementationOnce(async (...args) => ({
+        ...(await search(...args)),
+        coverage: { total: 3937, noSector: 729, v2Only: 1392, noCvss: 3 },
+      }));
       const result = await runToolContract(searchIcsAdvisoriesTool, {
         sector: 'Energy',
         cvssMin: 1,
@@ -437,12 +772,12 @@ UPDATE mirror_meta SET value = '3' WHERE key = 'ingest_content_version';
     });
 
     it('agrees the coverage sentences with a count of one, on both surfaces', async () => {
-      vi.spyOn(getCsafMirror(), 'coverageCounts').mockResolvedValue({
-        total: 1,
-        noSector: 1,
-        v2Only: 1,
-        noCvss: 1,
-      });
+      const service = getCsafMirror();
+      const search = service.search.bind(service);
+      vi.spyOn(service, 'search').mockImplementationOnce(async (...args) => ({
+        ...(await search(...args)),
+        coverage: { total: 1, noSector: 1, v2Only: 1, noCvss: 1 },
+      }));
       const result = await runToolContract(searchIcsAdvisoriesTool, {
         sector: 'Energy',
         cvssMin: 1,
@@ -805,24 +1140,28 @@ UPDATE mirror_meta SET value = '3' WHERE key = 'ingest_content_version';
       });
 
       it('prints the counts it reads thousands-grouped', async () => {
-        const counts = vi.spyOn(getCsafMirror(), 'filterCounts').mockResolvedValue([
-          { filter: 'vendor', alone: 1046, restoredByDropping: 0 },
-          { filter: 'cve', alone: 0, restoredByDropping: 1046 },
-        ]);
+        const service = getCsafMirror();
+        const search = service.search.bind(service);
+        vi.spyOn(service, 'search').mockImplementationOnce(async (...args) => ({
+          ...(await search(...args)),
+          filterCounts: [
+            { filter: 'vendor', alone: 1046, restoredByDropping: 0 },
+            { filter: 'cve', alone: 0, restoredByDropping: 1046 },
+          ],
+        }));
         const notice = await noticeOf({ vendor: 'acme', cve: 'CVE-2099-00001' });
-        expect(counts).toHaveBeenCalledOnce();
         expect(notice).toContain('Dropping cve restores 1,046 advisories.');
       });
 
       it('a cursor past the end of a non-zero result is not a zero-hit: no count pass, no notice', async () => {
-        const counts = vi.spyOn(getCsafMirror(), 'filterCounts');
+        const search = vi.spyOn(getCsafMirror(), 'search');
         const cursor = encodeCursor({ offset: 5, limit: 2 });
         const past = await run({ publisher: 'coordinator', limit: 2, cursor });
         const structured = past.structuredContent as Structured;
         expect(structured.results).toEqual([]);
         expect(structured.totalCount).toBe(2);
         expect(structured.notice).toBeUndefined();
-        expect(counts).not.toHaveBeenCalled();
+        expect(await search.mock.results[0]?.value).not.toHaveProperty('filterCounts');
       });
 
       it.each(['vendor', 'product'])(
@@ -836,12 +1175,13 @@ UPDATE mirror_meta SET value = '3' WHERE key = 'ingest_content_version';
       );
 
       it('runs the count pass only on a zero-hit result', async () => {
-        const counts = vi.spyOn(getCsafMirror(), 'filterCounts');
+        const search = vi.spyOn(getCsafMirror(), 'search');
         await run({ vendor: 'acme' });
         await run({ limit: 1 });
-        expect(counts).not.toHaveBeenCalled();
+        expect(await search.mock.results[0]?.value).not.toHaveProperty('filterCounts');
+        expect(await search.mock.results[1]?.value).not.toHaveProperty('filterCounts');
         await run({ vendor: 'acme', publisher: 'other' });
-        expect(counts).toHaveBeenCalledOnce();
+        expect(await search.mock.results[2]?.value).toHaveProperty('filterCounts');
       });
     });
 
@@ -1122,12 +1462,19 @@ UPDATE mirror_meta SET value = '3' WHERE key = 'ingest_content_version';
           return page;
         });
         try {
-          const result = await runToolContract(searchIcsAdvisoriesTool, { cve: 'CVE-2099-99999' });
+          const result = await runToolContract(searchIcsAdvisoriesTool, {
+            vendor: 'Acme',
+            cve: 'CVE-2099-99999',
+          });
           expect(result.structuredContent).toMatchObject({
             totalCount: 0,
             notice: expect.stringContaining('2 documents failed'),
           });
           expect(contentText(result)).toContain('partial coverage');
+          const notice = (result.structuredContent as Structured).notice;
+          expect(notice).toContain('No indexed ICS advisory covers that CVE');
+          expect(notice).toContain('Dropping cve restores 1 indexed advisory');
+          expect(contentText(result)).toContain('Dropping cve restores 1 indexed advisory');
           expect((await service.state()).failedDocumentCount).toBe(0);
         } finally {
           query.mockRestore();

@@ -96,6 +96,21 @@ describe('cisa_list_reference', () => {
     expect(JSON.stringify(result)).not.toMatch(DRIFTING_CATALOG_COUNT);
   });
 
+  it('describes KEV fields and sends callers to search for current label suggestions', async () => {
+    const result = await runToolContract(listReferenceTool, { topic: 'kev_fields' });
+    const guidance = 'Search with cisa_search_kev for suggestions from the current snapshot.';
+    expect(result.structuredContent).toHaveProperty('summary', expect.stringContaining(guidance));
+    expect(firstText(result.content)).toContain(guidance);
+  });
+
+  it('offers sources for initial index progress and diagnosing another tool failure', async () => {
+    const result = await runToolContract(listReferenceTool, { topic: 'sources' });
+    for (const guidance of ['first seed', 'when another tool fails']) {
+      expect(result.structuredContent).toHaveProperty('summary', expect.stringContaining(guidance));
+      expect(firstText(result.content)).toContain(guidance);
+    }
+  });
+
   it('describes assigned due dates without fixed historical gaps on both surfaces', async () => {
     const result = await runToolContract(listReferenceTool, { topic: 'kev_fields' });
     expect(result.structuredContent).toHaveProperty(

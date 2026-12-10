@@ -11,11 +11,9 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
+import { CVE_ID_REGEX, CWE_ID_REGEX } from '@/reference/vulnerability-identifiers.js';
 import { daysBetween } from '@/services/kev-catalog/parse.js';
 import type { KevRecord } from '@/services/kev-catalog/types.js';
-
-/** The CVE ID pattern the published KEV schema declares. */
-export const CVE_ID_REGEX = /^CVE-[0-9]{4}-[0-9]{4,19}$/;
 
 /**
  * A CVE identifier as callers type it: whitespace and a lowercase `cve-` prefix
@@ -25,11 +23,7 @@ export const CVE_ID_REGEX = /^CVE-[0-9]{4}-[0-9]{4,19}$/;
 export const CveIdInputSchema = z.string().trim().toUpperCase().regex(CVE_ID_REGEX);
 
 /** A CWE identifier as callers type it, normalized the same way — `" cwe-79 "` is `CWE-79`. */
-export const CweIdInputSchema = z
-  .string()
-  .trim()
-  .toUpperCase()
-  .regex(/^CWE-[0-9]+$/);
+export const CweIdInputSchema = z.string().trim().toUpperCase().regex(CWE_ID_REGEX);
 
 /** An ISO calendar date, `YYYY-MM-DD`. */
 export const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
@@ -118,12 +112,7 @@ export const KevRecordSchema = z
       .optional()
       .describe('Whether the entry falls in the BOD 26-04 three-day forensic-triage tier.'),
     cwes: z
-      .array(
-        z
-          .string()
-          .regex(/^CWE-[0-9]+$/)
-          .describe('One CWE identifier.'),
-      )
+      .array(z.string().regex(CWE_ID_REGEX).describe('One CWE identifier.'))
       .optional()
       .describe(
         'Associated CWEs. Empty on some entries, and a CWE filter excludes those. Absent under detail "summary".',

@@ -22,8 +22,9 @@ import {
   READ_INPUT_LIMITS,
 } from '@/mcp-server/read-limits.js';
 import { KevFreshnessSchema, renderKevFreshness } from '@/mcp-server/schemas/kev-freshness.js';
-import { CVE_ID_REGEX, CveIdInputSchema, ISO_DATE_REGEX } from '@/mcp-server/schemas/kev-record.js';
+import { CveIdInputSchema, ISO_DATE_REGEX } from '@/mcp-server/schemas/kev-record.js';
 import { BOD_2604_BASIS, BOD_2604_CAVEAT, resolveBod2604Timeline } from '@/reference/bod-2604.js';
+import { CVE_ID_REGEX } from '@/reference/vulnerability-identifiers.js';
 import { getKevCatalog } from '@/services/kev-catalog/kev-catalog-service.js';
 import { daysBetween } from '@/services/kev-catalog/parse.js';
 import { SSVC_OUTCOMES } from '@/services/vulnrichment/types.js';

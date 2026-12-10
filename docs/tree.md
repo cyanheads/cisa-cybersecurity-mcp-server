@@ -1,6 +1,6 @@
 # cisa-cybersecurity-mcp-server - Directory Structure
 
-Generated on: 2026-11-28 01:11:29
+Generated on: 2026-12-10 14:18:13
 
 ```text
 cisa-cybersecurity-mcp-server/
@@ -170,12 +170,14 @@ cisa-cybersecurity-mcp-server/
 │   │   │       ├── list-reference.tool.ts
 │   │   │       ├── search-ics-advisories.tool.ts
 │   │   │       └── search-kev.tool.ts
-│   │   └── read-limits.ts
+│   │   ├── read-limits.ts
+│   │   └── search-cursor.ts
 │   ├── reference/
 │   │   ├── bod-2604.ts
 │   │   ├── cvss.ts
 │   │   ├── sectors.ts
-│   │   └── tables.ts
+│   │   ├── tables.ts
+│   │   └── vulnerability-identifiers.ts
 │   ├── services/
 │   │   ├── cisa-feeds/
 │   │   │   ├── cisa-feeds-service.ts
@@ -186,6 +188,7 @@ cisa-cybersecurity-mcp-server/
 │   │   │   ├── ingest.ts
 │   │   │   ├── normalize.ts
 │   │   │   ├── schema.ts
+│   │   │   ├── search-identifiers.ts
 │   │   │   ├── sync-lease.ts
 │   │   │   ├── tar.ts
 │   │   │   └── types.ts
@@ -238,6 +241,7 @@ cisa-cybersecurity-mcp-server/
 │   │   │       ├── search-ics-advisories.tool.test.ts
 │   │   │       └── search-kev.tool.test.ts
 │   │   ├── read-limits.test.ts
+│   │   ├── search-cursor.test.ts
 │   │   └── unopenable-index.test.ts
 │   ├── reference/
 │   │   ├── bod-2604.test.ts

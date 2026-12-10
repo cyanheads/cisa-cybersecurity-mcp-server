@@ -13,7 +13,6 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { decodeCursor, encodeCursor } from '@cyanheads/mcp-ts-core/utils';
 import {
   applyReadLimit,
   READ_INPUT_HARD_CEILING,
@@ -26,14 +25,22 @@ import {
   CveIdInputSchema,
   CweIdInputSchema,
 } from '@/mcp-server/schemas/kev-record.js';
+import { searchCursor } from '@/mcp-server/search-cursor.js';
 import { SEVERITY_BANDS } from '@/reference/cvss.js';
 import { SECTOR_FILTER_VALUES } from '@/reference/sectors.js';
-import { getCsafMirror } from '@/services/csaf-mirror/csaf-mirror-service.js';
+import {
+  getCsafMirror,
+  requestedAdvisoryCves,
+} from '@/services/csaf-mirror/csaf-mirror-service.js';
 import {
   CWE_INGEST_CONTENT_VERSION,
   VENDOR_ADVISORIES_INGEST_CONTENT_VERSION,
 } from '@/services/csaf-mirror/ingest.js';
-import { ADVISORY_ID_PATTERN } from '@/services/csaf-mirror/normalize.js';
+import {
+  ADVISORY_ID_PATTERN,
+  toFtsMatch,
+  toSubstringGlob,
+} from '@/services/csaf-mirror/normalize.js';
 import {
   type AdvisoryFilterCount,
   type AdvisoryFilterKey,
@@ -47,7 +54,7 @@ const MAX_PAGE_SIZE = READ_INPUT_LIMITS.cisa_search_ics_advisories.cap;
 export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
   title: 'cisa_search_ics_advisories',
   description:
-    'Search the CISA industrial control system advisory corpus — every CSAF 2.0 advisory covering PLC, HMI, SCADA, building-automation, and medical-device products from 2010 onward. Filter by vendor, product, CVE, CWE, CVSS range, severity band, critical-infrastructure sector, advisory series, publication date, revision date, or whether an advisory covers a CVE in the CISA Known Exploited Vulnerabilities catalog, and run full-text search over advisory titles, vendor and product names, and originating vendor advisory reference summaries. Sector filtering reaches only advisories that carry a sector note, which begins in 2017; the response reports how many documents a sector filter can never match. Returns advisory IDs for cisa_get_advisory, the CVEs each advisory covers and which of them are in KEV, and the source URL and attribution every advisory response carries.',
+    'Search the CISA industrial control system advisory corpus — every CSAF 2.0 advisory covering PLC, HMI, SCADA, building-automation, and medical-device products from 2010 onward. Filter by vendor, product, CVE, CWE, CVSS range, severity band, critical-infrastructure sector, advisory series, publication date, revision date, or whether an advisory covers a CVE in the CISA Known Exploited Vulnerabilities catalog. Full-text search covers advisory titles and summaries, vendor and product names, originating vendor advisory reference summaries, vulnerability summary and description notes, and CWE names. Sector filtering reaches only advisories that carry a sector note, which begins in 2017; the response reports how many documents a sector filter can never match. Returns advisory IDs for cisa_get_advisory, the CVEs each advisory covers and which of them are in KEV, and the source URL and attribution every advisory response carries.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 
   input: z.object({
@@ -56,7 +63,7 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
       .min(2)
       .optional()
       .describe(
-        'Full-text search over advisory titles, vendor and product names, and originating vendor advisory reference summaries. Tokens are AND-combined; FTS5 operators in the input are neutralized rather than honored, and a token with no letter or digit is ignored. Needs at least one word or number.',
+        'Full-text search over advisory titles and summaries, vendor and product names, originating vendor advisory reference summaries, vulnerability summary and description notes, and CWE names. FTS5 operators are treated as text. Punctuation-only tokens are ignored, and the remaining tokens are AND-combined. Needs at least one word or number. For exact membership use cve, cves, or cwe. For an ICSA or ICSMA ID use cisa_get_advisory. The response gives exact lookup guidance when q mentions these identifiers.',
       ),
     vendor: z
       .string()
@@ -75,8 +82,16 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
         'Case-insensitive literal substring of a product name. Surrounding whitespace is trimmed before the two-character minimum.',
       ),
     cve: CveIdInputSchema.optional().describe(
-      'Exact CVE membership, e.g. CVE-2021-44228. Case and surrounding whitespace are normalized.',
+      'Exact CVE membership, e.g. CVE-2021-44228. Case and surrounding whitespace are normalized. When cves is also supplied, include this CVE as the first member of the combined filter.',
     ),
+    cves: z
+      .array(CveIdInputSchema.describe('One CVE identifier.'))
+      .min(1)
+      .max(1000)
+      .optional()
+      .describe(
+        'Exact membership in any of these CVEs, or the scalar cve if also supplied. Case and surrounding whitespace are normalized and duplicate IDs are removed. Other filters still AND together.',
+      ),
     cwe: CweIdInputSchema.optional().describe(
       'Exact CWE identifier, e.g. CWE-787, matched against every vulnerability entry in the advisory. Case and surrounding whitespace are normalized. A parent class does not match its children.',
     ),
@@ -135,7 +150,9 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
     sortBy: z
       .enum(['relevance', 'published', 'revised', 'maxCvss'])
       .default('revised')
-      .describe('Field to sort by. relevance requires q and ranks by FTS5 bm25.'),
+      .describe(
+        'relevance requires q and ranks by FTS5 bm25, with lower weight for advisory summaries, vulnerability notes, and CWE names.',
+      ),
     order: z
       .enum(['asc', 'desc'])
       .default('desc')
@@ -152,7 +169,9 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
     cursor: z
       .string()
       .optional()
-      .describe('Opaque pagination cursor from a previous call. Omit for the first page.'),
+      .describe(
+        'Opaque continuation from a previous call with the same filters and sort. Omit for the first page.',
+      ),
   }),
 
   output: z.object({
@@ -186,6 +205,12 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
               .array(z.string().describe('One CVE identifier.'))
               .describe('Up to twenty CVEs; cveCount carries the full count.'),
             cveCount: z.number().int().describe('Distinct CVEs the advisory covers.'),
+            matchedCves: z
+              .array(z.string().describe('One requested CVE identifier.'))
+              .optional()
+              .describe(
+                'Requested CVEs this advisory covers, in request order, from its full CVE list. Present when cve or cves was supplied.',
+              ),
             kevCves: z
               .array(z.string().describe('One CVE identifier.'))
               .optional()
@@ -229,6 +254,12 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
           .describe('One matching advisory.'),
       )
       .describe('Matching advisories for this page.'),
+    unmatchedCves: z
+      .array(z.string().describe('One requested CVE identifier.'))
+      .optional()
+      .describe(
+        'Requested CVEs absent across the entire index, regardless of other filters or pagination. Present when cve or cves was supplied and index coverage is complete.',
+      ),
     cursor: z
       .string()
       .optional()
@@ -287,6 +318,13 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
   },
 
   errors: [
+    {
+      reason: 'invalid_cursor',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'The cursor is malformed or belongs to a different tool, filter set, or sort.',
+      recovery:
+        'Omit cursor to restart from the first page, or use the cursor with the same filters and sort.',
+    },
     {
       reason: 'read_limit_exceeded',
       code: JsonRpcErrorCode.ValidationError,
@@ -388,6 +426,41 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
       );
     }
 
+    const query: Omit<AdvisorySearchFilters, 'limit' | 'offset'> = {
+      q: input.q,
+      vendor: input.vendor,
+      product: input.product,
+      cve: input.cve,
+      cves: input.cves,
+      cwe: input.cwe,
+      inKev: input.inKev,
+      cvssMin: input.cvssMin,
+      cvssMax: input.cvssMax,
+      severity: input.severity,
+      sector: input.sector as AdvisorySearchFilters['sector'],
+      series: input.series,
+      publisher: input.publisher,
+      publishedFrom: input.publishedFrom,
+      publishedTo: input.publishedTo,
+      revisedFrom: input.revisedFrom,
+      revisedTo: input.revisedTo,
+      sortBy: input.sortBy,
+      order: input.order,
+    };
+    const requested = requestedAdvisoryCves(query);
+    const pagination = searchCursor('cisa_search_ics_advisories', {
+      ...query,
+      cve: undefined,
+      cves: requested.length ? [...requested].sort() : undefined,
+      q: query.q === undefined ? undefined : toFtsMatch(query.q),
+      vendor: query.vendor === undefined ? undefined : toSubstringGlob(query.vendor),
+      product: query.product === undefined ? undefined : toSubstringGlob(query.product),
+    });
+    const offset = pagination.offset(input.cursor, () => {
+      throw ctx.fail('invalid_cursor', 'The pagination cursor is invalid for this search.');
+    });
+    const filters: AdvisorySearchFilters = { ...query, limit, offset };
+
     const mirror = getCsafMirror();
     const availability = await mirror.availability();
     if (availability.status === 'busy') {
@@ -411,43 +484,18 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
     const kev = kevView?.snapshot;
     const kevCves = kev ? new Set(kev.byId.keys()) : undefined;
 
-    const offset = input.cursor ? decodeCursor(input.cursor, ctx).offset : 0;
-    const filters: AdvisorySearchFilters = {
-      q: input.q,
-      vendor: input.vendor,
-      product: input.product,
-      cve: input.cve,
-      cwe: input.cwe,
-      inKev: input.inKev,
-      cvssMin: input.cvssMin,
-      cvssMax: input.cvssMax,
-      severity: input.severity,
-      sector: input.sector as AdvisorySearchFilters['sector'],
-      series: input.series,
-      publisher: input.publisher,
-      publishedFrom: input.publishedFrom,
-      publishedTo: input.publishedTo,
-      revisedFrom: input.revisedFrom,
-      revisedTo: input.revisedTo,
-      sortBy: input.sortBy,
-      order: input.order,
-      limit,
-      offset,
-    };
-
-    const content =
-      input.cwe !== undefined || input.q !== undefined ? await mirror.contentState() : undefined;
-    const stored = content?.stored ?? 0;
+    const page = await mirror.search(filters, ctx, kevCves);
+    const stored = page.ingestContentVersion ?? 0;
     const cweMayBeIncomplete = input.cwe !== undefined && stored < CWE_INGEST_CONTENT_VERSION;
     const qMayBeIncomplete =
       input.q !== undefined && stored < VENDOR_ADVISORIES_INGEST_CONTENT_VERSION;
-    const page = await mirror.search(filters, ctx, kevCves);
     const state = await mirror.state();
     const hasMore = offset + page.items.length < page.total;
 
     const applied: Record<string, string> = {};
     for (const [key, value] of Object.entries(filters)) {
-      if (value !== undefined) applied[key] = String(value);
+      if (value === undefined || (key === 'cve' && input.cves)) continue;
+      applied[key] = key === 'cves' ? requested.join(', ') : String(value);
     }
     if (input.inKev !== undefined && kev) applied.kevCatalogVersion = kev.catalogVersion;
 
@@ -462,14 +510,16 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
     });
     ctx.enrich.total(page.total);
 
-    if (input.sector) {
-      const coverage = await mirror.coverageCounts();
+    const coverage = page.coverage;
+    if (input.sector && coverage) {
       ctx.enrich({
         sectorCoverage: `${formatCount(coverage.noSector)} of ${advisories(coverage.total)} ${coverage.noSector === 1 ? 'carries' : 'carry'} no sector note and cannot match a sector filter. Coverage begins in 2017 and is complete from 2023; every advisory published before 2017 is excluded by this filter regardless of which sectors it affects.`,
       });
     }
-    if (input.cvssMin !== undefined || input.cvssMax !== undefined || input.severity) {
-      const coverage = await mirror.coverageCounts();
+    if (
+      coverage &&
+      (input.cvssMin !== undefined || input.cvssMax !== undefined || input.severity)
+    ) {
       ctx.enrich({
         cvssCoverage: `${advisories(coverage.v2Only)} ${coverage.v2Only === 1 ? 'scores' : 'score'} only in CVSS v2, where the upstream publishes no severity label and the band is derived. ${advisories(coverage.noCvss)} ${coverage.noCvss === 1 ? 'carries' : 'carry'} no CVSS score and cannot match a score filter.`,
       });
@@ -478,16 +528,34 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
     /* `notice` is last-wins across enrich calls, `truncated()` included, so every
      * notice source is collected here and written once. */
     const notices: string[] = [];
-    if (page.total === 0) {
-      if (page.failedDocumentCount !== undefined) {
-        notices.push(
-          `No indexed advisory matches. The advisory index has partial coverage: ${page.failedDocumentCount} ${page.failedDocumentCount === 1 ? 'document failed' : 'documents failed'} to index. A matching advisory may be missing. Check cisa_list_reference with topic sources and retry after the index recovers.`,
-        );
-      } else {
-        const counts = await mirror.filterCounts(filters, kevCves);
-        const zeroHit = zeroHitNotice(filters, counts, cweMayBeIncomplete, qMayBeIncomplete);
-        if (zeroHit) notices.push(zeroHit);
-      }
+    const partial = page.failedDocumentCount !== undefined;
+    if (partial) {
+      notices.push(
+        `${page.total === 0 ? 'No indexed advisory matches. ' : ''}The advisory index has partial coverage: ${page.failedDocumentCount} ${page.failedDocumentCount === 1 ? 'document failed' : 'documents failed'} to index. A matching advisory may be missing. Check cisa_list_reference with topic sources and retry after the index recovers.`,
+      );
+      if (input.cve || input.cves)
+        notices.push('Unmatched CVEs are unknown with partial index coverage.');
+    }
+    if (page.filterCounts) {
+      const zeroHit = zeroHitNotice(
+        filters,
+        page.filterCounts,
+        cweMayBeIncomplete,
+        qMayBeIncomplete,
+        partial,
+      );
+      if (zeroHit) notices.push(zeroHit);
+    }
+    if (page.identifierRoutes) {
+      const routes = page.identifierRoutes.map((route) => {
+        if (route.via === 'cisa_get_advisory') return `${route.id}: use ${route.via}`;
+        const count =
+          route.indexedCount === undefined
+            ? 'coverage unknown'
+            : advisories(route.indexedCount, true);
+        return `${route.id}: use ${route.via} (${count})`;
+      });
+      notices.push(`Exact lookups for identifiers in q: ${routes.join('; ')}.`);
     }
     if (cweMayBeIncomplete) {
       notices.push(
@@ -529,7 +597,8 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
 
     return {
       results: page.items,
-      ...(hasMore ? { cursor: encodeCursor({ offset: offset + page.items.length, limit }) } : {}),
+      ...(page.unmatchedCves ? { unmatchedCves: page.unmatchedCves } : {}),
+      ...(hasMore ? { cursor: pagination.next(offset + page.items.length, limit) } : {}),
       hasMore,
     };
   },
@@ -539,6 +608,8 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
       `**${result.results.length} advisories on this page** (more available: ${result.hasMore ? 'yes' : 'no'}).`,
     ];
     if (result.cursor) lines.push(`**Next cursor:** \`${result.cursor}\``);
+    if (result.unmatchedCves)
+      lines.push(`**Unmatched CVEs:** ${result.unmatchedCves.join(', ') || 'none'}`);
     lines.push('');
 
     for (const advisory of result.results) {
@@ -555,6 +626,7 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
       lines.push(
         `**CVEs (${advisory.cveCount}):** ${advisory.cves.length > 0 ? advisory.cves.join(', ') : 'none listed'}`,
       );
+      if (advisory.matchedCves) lines.push(`**Matched CVEs:** ${advisory.matchedCves.join(', ')}`);
       if (advisory.kevCves) {
         lines.push(
           `**In KEV (${advisory.kevCves.length}):** ${
@@ -588,8 +660,8 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
 const formatCount = (count: number) => count.toLocaleString('en-US');
 
 /** `1 advisory`, `1,046 advisories`. */
-const advisories = (count: number) =>
-  `${formatCount(count)} ${count === 1 ? 'advisory' : 'advisories'}`;
+const advisories = (count: number, indexed = false) =>
+  `${formatCount(count)} ${indexed ? 'indexed ' : ''}${count === 1 ? 'advisory' : 'advisories'}`;
 
 /** A filter as the caller set it, e.g. `cvssMax=1`. */
 const setAs = (filters: AdvisorySearchFilters, key: AdvisoryFilterKey) =>
@@ -603,16 +675,20 @@ const setAs = (filters: AdvisorySearchFilters, key: AdvisoryFilterKey) =>
 function unmatchedFragment(
   filters: AdvisorySearchFilters,
   key: AdvisoryFilterKey,
+  partial: boolean,
 ): string | undefined {
+  const scope = partial ? 'indexed ' : '';
   switch (key) {
     case 'vendor':
-      return `${setAs(filters, key)} matches no advisory on its own. Vendor names are the advisory's own labels and are not normalized — the same company appears under several spellings. Try a shorter substring, or search with q instead.`;
+      return `${setAs(filters, key)} matches no ${scope}advisory on its own. Vendor names are the advisory's own labels and are not normalized — the same company appears under several spellings. Try a shorter substring, or search with q instead.`;
     case 'sector':
-      return `${setAs(filters, key)} matches no advisory on its own. Sector coverage begins in 2017, and an advisory with no sector note never matches a sector filter; sectorCoverage gives the count.`;
+      return `${setAs(filters, key)} matches no ${scope}advisory on its own. Sector coverage begins in 2017, and an advisory with no sector note never matches a sector filter; sectorCoverage gives the count.`;
     case 'cve':
-      return 'No ICS advisory covers that CVE; call cisa_check_cve_status to see whether it is in KEV instead.';
+      return `No ${scope}ICS advisory covers that CVE; call cisa_check_cve_status to see whether it is in KEV instead.`;
+    case 'cves':
+      return `No ${scope}ICS advisory covers any requested CVE. Call cisa_check_cve_status to check the requested IDs against KEV.`;
     case 'cwe':
-      return 'No ICS advisory lists that CWE on any of its vulnerabilities. CWE IDs match exactly — a parent class such as CWE-20 does not match its children. Call cisa_search_kev with the same cwe to check the KEV side.';
+      return `No ${scope}ICS advisory lists that CWE on any of its vulnerabilities. CWE IDs match exactly — a parent class such as CWE-20 does not match its children. Call cisa_search_kev with the same cwe to check the KEV side.`;
     case 'series':
       return filters.series === 'ICSMA'
         ? 'ICSMA covers medical devices, and no advisory in the index is in that series. Drop the series filter to include ICSA.'
@@ -643,6 +719,7 @@ function zeroHitNotice(
   allCounts: AdvisoryFilterCount[],
   cweMayBeIncomplete: boolean,
   qMayBeIncomplete: boolean,
+  partial: boolean,
 ): string {
   const cweWithheld =
     cweMayBeIncomplete && allCounts.some((count) => count.filter === 'cwe' && count.alone === 0);
@@ -654,14 +731,15 @@ function zeroHitNotice(
 
   const fragments: string[] = [];
   const plain: string[] = [];
+  const scope = partial ? 'indexed ' : '';
   for (const { filter } of unmatched) {
-    const fragment = unmatchedFragment(filters, filter);
+    const fragment = unmatchedFragment(filters, filter, partial);
     if (fragment) fragments.push(fragment);
     else plain.push(setAs(filters, filter));
   }
   if (plain.length > 0) {
     fragments.push(
-      `${plain.join(', ')} ${plain.length === 1 ? 'matches no advisory on its own — relax or drop it.' : 'each match no advisory on their own — relax or drop them.'}`,
+      `${plain.join(', ')} ${plain.length === 1 ? 'matches' : 'each match'} no ${scope}advisory ${plain.length === 1 ? 'on its own — relax or drop it.' : 'on their own — relax or drop them.'}`,
     );
   }
   if (cweWithheld || qMayBeIncomplete) return fragments.join(' ');
@@ -673,25 +751,25 @@ function zeroHitNotice(
     const restored = onlyUnmatched.restoredByDropping;
     fragments.push(
       restored > 0
-        ? `Dropping ${onlyUnmatched.filter} restores ${advisories(restored)}.`
-        : `Dropping ${onlyUnmatched.filter} alone restores nothing: the other filters match no advisory together either.`,
+        ? `Dropping ${onlyUnmatched.filter} restores ${advisories(restored, partial)}.`
+        : `Dropping ${onlyUnmatched.filter} alone restores nothing: the other filters match no ${scope}advisory together either.`,
     );
   }
   if (unmatched.length === 0 && counts.length > 1) {
     const restorers = counts.filter((count) => count.restoredByDropping > 0);
     fragments.push(
       restorers.length > 0
-        ? `Every filter matches advisories on its own; ${restorers
+        ? `Every filter matches ${scope}advisories on its own; ${restorers
             .map(
               (count) =>
-                `dropping ${count.filter} restores ${advisories(count.restoredByDropping)}`,
+                `dropping ${count.filter} restores ${advisories(count.restoredByDropping, partial)}`,
             )
             .join(', ')}.`
-        : 'Every filter matches advisories on its own, but no single filter explains the miss — only relaxing two or more of them together restores a result.',
+        : `Every filter matches ${scope}advisories on its own, but no single filter explains the miss — only relaxing two or more of them together restores a result.`,
     );
   }
 
-  if (fragments.length === 0) {
+  if (fragments.length === 0 && !partial) {
     fragments.push(
       'No advisory matches. Relax the narrowest filter, or call cisa_list_reference with topic sources to check the state of the index.',
     );

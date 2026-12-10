@@ -799,7 +799,7 @@ describe('toSubstringGlob', () => {
   it.each([
     ['ASCII, lowered to meet LOWER()', 'SIEMENS ag', '*siemens ag*'],
     ['a non-ASCII capital, as a class of both forms', 'GeutebrÃ¼ck', '*geutebr[Ãã]¼ck*'],
-    ['a non-ASCII lowercase letter, as a class of both forms', 'ü', '*[üÜ]*'],
+    ['a non-ASCII lowercase letter, as a class of both forms', 'ü', '*[Üü]*'],
     ['a letter whose uppercase is two characters, literal', 'Straße', '*straße*'],
     ['a caseless script, literal', '漏洞', '*漏洞*'],
     ['the GLOB syntax characters, as one-character classes', 'a*b?c[d]', '*a[*]b[?]c[[]d]*'],
@@ -810,6 +810,11 @@ describe('toSubstringGlob', () => {
 
   it('keeps a lone surrogate as an ordinary character', () => {
     expect(toSubstringGlob('a\uD800b')).toBe('*a\uD800b*');
+  });
+
+  it('uses one pattern for equivalent letters but preserves distinct GLOB classes', () => {
+    expect(toSubstringGlob('üB')).toBe(toSubstringGlob('Üb'));
+    expect(toSubstringGlob('Σb')).not.toBe(toSubstringGlob('ςB'));
   });
 
   it('builds in linear time on its worst case, a class for every character', () => {

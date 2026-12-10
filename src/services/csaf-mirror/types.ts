@@ -207,6 +207,8 @@ export interface AdvisorySearchResult {
    * was given.
    */
   kevCves?: string[];
+  /** Requested CVEs present in the full advisory membership, in request order. */
+  matchedCves?: string[];
   maxCvss?: AdvisoryMaxCvss;
   productCount: number;
   published: string;
@@ -227,6 +229,8 @@ export interface AdvisorySearchResult {
 export interface AdvisorySearchFilters {
   /** Exact CVE membership through `advisory_cves`, in canonical uppercase form. */
   cve?: string | undefined;
+  /** Additional canonical CVEs, unioned with cve when present. */
+  cves?: readonly string[] | undefined;
   cvssMax?: number | undefined;
   cvssMin?: number | undefined;
   /** Exact CWE membership through `advisory_cwes`, in canonical uppercase form, e.g. `CWE-787`. */
@@ -268,12 +272,30 @@ export interface AdvisoryFilterCount {
   restoredByDropping: number;
 }
 
+/** Counts behind the sector and CVSS coverage disclosures. */
+export interface AdvisoryCoverage {
+  noCvss: number;
+  noSector: number;
+  total: number;
+  v2Only: number;
+}
+
+/** Route to exact advisory or vulnerability lookup when q mentions an ID. */
+export type AdvisoryIdentifierRoute =
+  | { id: string; via: 'cisa_get_advisory' }
+  | { id: string; via: 'cve' | 'cwe'; indexedCount?: number };
+
 /** One page of advisory search results. */
 export interface AdvisorySearchPage {
-  /** Rejected documents in the same read snapshot as an empty search. */
+  coverage?: AdvisoryCoverage;
+  /** Rejected documents in the same read snapshot as the result. */
   failedDocumentCount?: number;
+  filterCounts?: AdvisoryFilterCount[];
+  identifierRoutes?: AdvisoryIdentifierRoute[];
+  ingestContentVersion?: number | null;
   items: AdvisorySearchResult[];
   total: number;
+  unmatchedCves?: string[];
 }
 
 /**
