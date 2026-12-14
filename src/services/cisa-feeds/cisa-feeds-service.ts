@@ -13,6 +13,7 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { withRetry, xmlParser } from '@cyanheads/mcp-ts-core/utils';
+import { CVE_ID_REGEX, identifierTokens } from '@/reference/vulnerability-identifiers.js';
 import { assertNotHtml, fetchUpstream, readUpstreamText } from '@/services/upstream-http.js';
 import { advisoryIdFromLink, normalizePubDate, stripFeedHtml } from './normalize.js';
 import type { FeedId, FeedItem, FeedsState, FeedWindow } from './types.js';
@@ -65,12 +66,19 @@ function toFeedItem(raw: unknown): FeedItem | null {
   if (title === '' && link === '') return null;
 
   const summary = stripFeedHtml(text(raw.description));
+  const cves = new Set<string>();
+  for (const field of [title, summary]) {
+    for (const id of identifierTokens(field)) {
+      if (CVE_ID_REGEX.test(id)) cves.add(id);
+    }
+  }
   const truncated = summary.length > SUMMARY_CAP;
   const advisoryId = advisoryIdFromLink(link);
 
   return {
     title,
     link,
+    cves: [...cves],
     pubDate: normalizePubDate(text(raw.pubDate)),
     summary: truncated ? `${summary.slice(0, SUMMARY_CAP - 1).trimEnd()}…` : summary,
     summaryTruncated: truncated,

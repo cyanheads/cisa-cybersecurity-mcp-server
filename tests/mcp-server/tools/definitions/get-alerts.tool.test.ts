@@ -28,6 +28,7 @@ import {
 } from '../../../fixtures/rss-feeds.js';
 import { strictClientValidator } from '../../../helpers/emitted-schema.js';
 import { firstText } from '../../../helpers/format-text.js';
+import { markdownHtml } from '../../../helpers/markdown-html.js';
 
 describe('cisa_get_alerts', () => {
   it('describes feed contents and points to the actual coverage dates', () => {
@@ -36,14 +37,39 @@ describe('cisa_get_alerts', () => {
     expect(getAlertsTool.input.shape.feed.description).not.toMatch(/days|weeks|months/);
   });
 
+  it.each([1200, 1201])('renders literal fields for a %i-character summary', async (length) => {
+    const summary = '*probe*'.padEnd(length, 'x');
+    const title = '*item* #';
+    const link = 'https://example.org/?v=1*ref*2';
+    const guid = '/node/*guid*';
+    const body = `<rss><channel><title>*feed*</title><item><title>${title}</title><link>${link}</link><guid>${guid}</guid><description>${summary}</description></item></channel></rss>`;
+    const http = createFetchMock([{ match: FEED_URLS.alerts, respond: new Response(body) }]);
+    http.install();
+    try {
+      const result = await runToolContract(getAlertsTool, { feed: 'alerts', detail: 'full' });
+      expect(result.structuredContent).toMatchObject({
+        feedTitle: '*feed*',
+        items: [{ title, guid, link, summary, summaryTruncated: false }],
+      });
+      const html = markdownHtml(firstText(result.content));
+      for (const literal of ['*feed*', title, guid, summary, `href="${link}">${link}</a>`]) {
+        expect(html).toContain(literal);
+      }
+      expect(result.structuredContent).toHaveProperty('items.0.cves', []);
+      expect(html).toContain('<strong>CVEs:</strong> none cited');
+    } finally {
+      http.restore();
+    }
+  });
+
   it('switches detail across cursor pages and shares a stale cached window', async () => {
     initCisaFeeds({ cacheTtlSeconds: 900, timeoutMs: 5000 });
     const now = vi.spyOn(Date, 'now').mockReturnValue(0);
     const fullText = `${'x'.repeat(1200)} & omitted suffix`;
-    const suffix = ' with *literal asterisks* and <b>plain text</b>';
+    const suffix = ' with *literal asterisks* and <b>plain text</b> CVE-2026-9999';
     const feed = buildAdvisoriesFeed().replace(
       'An alert with no advisory link.',
-      `${'x'.repeat(1200)} &amp;amp; omitted suffix with *literal asterisks* and &amp;lt;b&amp;gt;plain text&amp;lt;/b&amp;gt;`,
+      `${'x'.repeat(1200)} &amp;amp; omitted suffix with *literal asterisks* and &amp;lt;b&amp;gt;plain text&amp;lt;/b&amp;gt; CVE-2026-9999`,
     );
     let fail = false;
     const http = createFetchMock([
@@ -75,7 +101,7 @@ describe('cisa_get_alerts', () => {
         items: [{ guid: '/node/25500', summary: fullText + suffix, summaryTruncated: false }],
       });
       expect(firstText(full.content)).toContain(
-        fullText + ' with \\*literal asterisks\\* and \\<b>plain text\\</b>',
+        `${fullText} with \\*literal asterisks\\* and \\<b>plain text\\</b> CVE-2026-9999`,
       );
       expect(firstText(full.content)).toContain('Summary truncated:** no');
       const summary = await runToolContract(getAlertsTool, { cursor, detail: 'summary' });
@@ -109,6 +135,10 @@ describe('cisa_get_alerts', () => {
         items: [{ guid: '/node/25500', summary: fullText + suffix, summaryTruncated: false }],
       });
       expect(firstText(stale.content)).toContain(fullText);
+      for (const response of [summary, full, stale]) {
+        expect(response.structuredContent).toHaveProperty('items.0.cves', ['CVE-2026-9999']);
+        expect(firstText(response.content)).toContain('**CVEs:** CVE-2026-9999');
+      }
       expect(http.calls).toHaveLength(2);
     } finally {
       http.restore();
@@ -117,10 +147,23 @@ describe('cisa_get_alerts', () => {
 
   it('keeps linked descriptions capped and adds the advisory handoff only in full detail', async () => {
     const http = createFetchMock([
-      { match: FEED_URLS.ics, respond: new Response(buildIcsAdvisoriesFeedWithOversizedItem()) },
+      {
+        match: FEED_URLS.ics,
+        respond: new Response(
+          buildIcsAdvisoriesFeedWithOversizedItem()
+            .replace('Big ICS Advisory', 'Big ICS Advisory CVE-2026-3333')
+            .replace('&lt;/p&gt;', ' cve-2026-1111&lt;/p&gt;'),
+        ),
+      },
     ]);
     http.install();
     try {
+      const first = await getAlertsTool.handler(
+        getAlertsTool.input.parse({ feed: 'ics' }),
+        createMockContext({ errors: getAlertsTool.errors }),
+      );
+      expect(first.items[0]?.cves).toEqual(['CVE-2026-3333', 'CVE-2026-1111']);
+      first.items[0]!.cves.pop();
       const summary = await runToolContract(getAlertsTool, { feed: 'ics' });
       const full = await runToolContract(getAlertsTool, { feed: 'ics', detail: 'full' });
       const guidance = 'Call cisa_get_advisory with advisoryId ICSA-26-260-08.';
@@ -130,6 +173,13 @@ describe('cisa_get_alerts', () => {
       expect(firstText(full.content)).toContain(guidance);
       expect(summary.structuredContent).not.toHaveProperty('items.0.guidance');
       expect(firstText(summary.content)).not.toContain(guidance);
+      for (const response of [summary, full]) {
+        expect(response.structuredContent).toHaveProperty('items.0.cves', [
+          'CVE-2026-3333',
+          'CVE-2026-1111',
+        ]);
+        expect(firstText(response.content)).toContain('**CVEs:** CVE-2026-3333, CVE-2026-1111');
+      }
       expect(http.calls).toHaveLength(1);
     } finally {
       http.restore();
@@ -163,6 +213,7 @@ describe('cisa_get_alerts', () => {
       expect(result.structuredContent).toHaveProperty('items', [
         {
           title: 'Acme Widget Advisory',
+          cves: [],
           link: 'https://www.cisa.gov/news-events/ics-advisories/icsa-26-260-07',
           pubDate: '2026-09-18T12:00:00.000Z',
           summary: 'Acme published a fix.',
@@ -172,6 +223,7 @@ describe('cisa_get_alerts', () => {
         },
         {
           title: 'Widget Corp Alert',
+          cves: [],
           link: 'https://www.cisa.gov/news-events/alerts/aa26-260a',
           pubDate: '2026-09-17T09:00:00.000Z',
           summary: `${'x'.repeat(1199)}…`,

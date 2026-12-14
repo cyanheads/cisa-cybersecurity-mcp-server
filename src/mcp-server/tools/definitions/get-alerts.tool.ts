@@ -9,11 +9,10 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { applyReadLimit, READ_INPUT_HARD_CEILING } from '@/mcp-server/read-limits.js';
 import { CalendarDateInputSchema } from '@/mcp-server/schemas/kev-record.js';
-import {
-  getCisaFeeds,
-  SUMMARY_CAP,
-  UPSTREAM_WINDOW_SIZE,
-} from '@/services/cisa-feeds/cisa-feeds-service.js';
+import { renderNotice } from '@/mcp-server/schemas/render-enrichment.js';
+import { renderUrl } from '@/mcp-server/schemas/render-url.js';
+import { CVE_ID_REGEX } from '@/reference/vulnerability-identifiers.js';
+import { getCisaFeeds, UPSTREAM_WINDOW_SIZE } from '@/services/cisa-feeds/cisa-feeds-service.js';
 import { ADVISORY_ID_PATTERN } from '@/services/csaf-mirror/normalize.js';
 
 const WINDOW_CAVEAT =
@@ -36,7 +35,7 @@ function parseFeedCursor(cursor: string) {
 export const getAlertsTool = tool('cisa_get_alerts', {
   title: 'cisa_get_alerts',
   description:
-    'List recent CISA publications from the combined advisories, alerts, or ICS advisories feed. Cursors continue within the available 30-item rolling window. Upstream provides no pagination, history, or date-range query. See window.oldest and window.newest for the dates the window covers. For ICS advisory history beyond the window, use cisa_search_ics_advisories.',
+    'List recent CISA publications from the combined advisories, alerts, or ICS advisories feed. Both detail modes list the CVEs cited in each title and full feed description, even when the summary is capped. Citations do not establish applicability or KEV membership. Cursors continue within the available 30-item rolling window. Upstream provides no pagination, history, or date-range query. See window.oldest and window.newest for the dates the window covers. For ICS advisory history beyond the window, use cisa_search_ics_advisories.',
   annotations: { readOnlyHint: true, idempotentHint: true },
 
   input: z.object({
@@ -97,6 +96,11 @@ export const getAlertsTool = tool('cisa_get_alerts', {
               .string()
               .describe('Item title, trimmed — upstream carries trailing whitespace.'),
             link: z.string().describe('Absolute URL of the canonical page for the item.'),
+            cves: z
+              .array(z.string().regex(CVE_ID_REGEX).describe('One cited CVE ID.'))
+              .describe(
+                'Distinct CVE IDs cited in the title and full plain-text description, in first-appearance order in both detail modes. Citations alone establish neither applicability nor KEV membership.',
+              ),
             pubDate: z
               .string()
               .describe(
@@ -167,6 +171,7 @@ export const getAlertsTool = tool('cisa_get_alerts', {
   },
 
   enrichmentTrailer: {
+    notice: { render: renderNotice },
     windowCaveat: { label: 'Window' },
   },
 
@@ -214,6 +219,7 @@ export const getAlertsTool = tool('cisa_get_alerts', {
       ? remaining.filter((item) => item.pubDate.slice(0, 10) >= (input.since as string))
       : remaining;
     const items = filtered.slice(0, limit).map(({ fullDescription, ...item }) => {
+      item.cves = [...item.cves];
       if (input.detail !== 'full') return item;
       if (fullDescription !== undefined)
         return { ...item, summary: fullDescription, summaryTruncated: false };
@@ -290,24 +296,25 @@ export const getAlertsTool = tool('cisa_get_alerts', {
 
   format: (result) => {
     const lines: string[] = [
-      `# ${result.feedTitle || result.feed}`,
-      `**Feed:** ${result.feed} · **Source:** ${result.feedUrl}`,
+      `# ${escapeMarkdownInline(result.feedTitle || result.feed)}`,
+      `**Feed:** ${result.feed} · **Source:** ${renderUrl(result.feedUrl)}`,
       `**Fetched:** ${result.fetchedAt} · **Stale:** ${result.stale ? 'yes — refresh failed; newer publications may be missing. Retry in a few minutes.' : 'no'}`,
       `**More available:** ${result.hasMore ? 'yes' : 'no'}`,
-      ...(result.cursor ? [`**Next cursor:** ${result.cursor}`] : []),
-      `**Window:** ${result.window.itemCount} item(s) shown, covering ${
-        result.window.oldest ?? 'unknown'
-      } → ${result.window.newest ?? 'unknown'} out of an upstream window of ${result.window.upstreamWindowSize}.`,
+      ...(result.cursor ? [`**Next cursor:** \`${result.cursor}\``] : []),
+      `**Window:** ${result.window.itemCount} item(s) shown, covering ${escapeMarkdownInline(
+        result.window.oldest ?? 'unknown',
+      )} → ${escapeMarkdownInline(result.window.newest ?? 'unknown')} out of an upstream window of ${result.window.upstreamWindowSize}.`,
       '',
     ];
     for (const item of result.items) {
-      lines.push(`### ${item.title}`);
-      lines.push(`**Published:** ${item.pubDate} · **Link:** ${item.link}`);
-      lines.push(`**guid (upstream node path):** ${item.guid}`);
-      if (item.advisoryId) lines.push(`**Advisory ID:** ${item.advisoryId}`);
+      lines.push(`### ${escapeMarkdownInline(item.title)}`);
       lines.push(
-        item.summary.length > SUMMARY_CAP ? escapeMarkdownInline(item.summary) : item.summary,
+        `**Published:** ${escapeMarkdownInline(item.pubDate)} · **Link:** ${renderUrl(item.link)}`,
       );
+      lines.push(`**guid (upstream node path):** ${escapeMarkdownInline(item.guid)}`);
+      if (item.advisoryId) lines.push(`**Advisory ID:** ${item.advisoryId}`);
+      lines.push(`**CVEs:** ${item.cves.join(', ') || 'none cited'}`);
+      lines.push(escapeMarkdownInline(item.summary));
       lines.push(`**Summary truncated:** ${item.summaryTruncated ? 'yes' : 'no'}`);
       if (item.guidance) lines.push(`**Guidance:** ${item.guidance}`);
       lines.push('');

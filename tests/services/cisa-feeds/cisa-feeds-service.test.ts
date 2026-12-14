@@ -71,10 +71,19 @@ describe('CisaFeedsService', () => {
       const window = await getCisaFeeds().window('alerts', createMockContext());
       expect(window.feedTitle).toBe('Alerts');
       expect(window.items).toEqual([
-        { title: '123', link: '', summary: 'body', summaryTruncated: false, pubDate: '', guid: '' },
+        {
+          title: '123',
+          link: '',
+          cves: [],
+          summary: 'body',
+          summaryTruncated: false,
+          pubDate: '',
+          guid: '',
+        },
         {
           title: '',
           link: 'https://example.test/item',
+          cves: [],
           summary: '',
           summaryTruncated: false,
           pubDate: '',
@@ -83,6 +92,29 @@ describe('CisaFeedsService', () => {
       ]);
       expect(window.oldest).toBeNull();
       expect(window.newest).toBeNull();
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('collects standalone CVEs in title then stripped description order', async () => {
+    const feed = `<rss><channel><item>
+      <title>cve-2026-9999, CVE-2026-7777</title>
+      <description>&lt;a href="/CVE-2026-1234"&gt;CvE-2026-0001&lt;/a&gt;
+        CVE-2026-9999 CVE-2026-0001 CVE-2026-123 CVE-202-1234 CVE-2026-12345678901234567890
+        éCVE-2026-1111 CVE-2026-2222b vendor-CVE-2026-3333 CVE-2026-4444-rc CVE-2026-5555_
+        (CVE-2026-1234567890123456789).</description>
+    </item></channel></rss>`;
+    const http = createFetchMock([{ match: FEED_URLS.alerts, respond: new Response(feed) }]);
+    http.install();
+    try {
+      const window = await getCisaFeeds().window('alerts', createMockContext());
+      expect(window.items[0]?.cves).toEqual([
+        'CVE-2026-9999',
+        'CVE-2026-7777',
+        'CVE-2026-0001',
+        'CVE-2026-1234567890123456789',
+      ]);
     } finally {
       http.restore();
     }
