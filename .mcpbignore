@@ -29,6 +29,7 @@
 # carry absolute local paths and directory listings, and a previously packed
 # bundle sits in the same output directory as the one being packed.
 *.tsbuildinfo
+/.tsbuildinfo*
 .DS_Store
 *.mcpb
 /coverage/
