@@ -7,12 +7,7 @@
 
 /** Classification of a URL parsed out of a KEV entry's `notes` field. */
 export type KevReferenceKind =
-  | 'nvd'
-  | 'cisa'
-  | 'bod_guidance'
-  | 'forensic_triage'
-  | 'vendor'
-  | 'other';
+  'nvd' | 'cisa' | 'bod_guidance' | 'forensic_triage' | 'vendor' | 'other';
 
 /** One reference URL parsed from `notes`, with its label when the segment carried one. */
 export interface KevReference {

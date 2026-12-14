@@ -34,6 +34,7 @@ import {
   NO_SSVC_METRIC_RECORD,
 } from '../../../fixtures/vulnrichment-records.js';
 import { contentText, firstText } from '../../../helpers/format-text.js';
+import { markdownHtml } from '../../../helpers/markdown-html.js';
 
 async function loadCatalog(extraRecords: unknown[] = []) {
   const http = createFetchMock([
@@ -53,6 +54,33 @@ async function loadCatalog(extraRecords: unknown[] = []) {
 }
 
 describe('cisa_get_ssvc', () => {
+  it('preserves complete CWE descriptions and links to the enrichment record', async () => {
+    await loadCatalog();
+    const cveId = 'CVE-2026-12345';
+    const url = cveToVulnrichmentUrl(cveId)!;
+    const descriptions = [
+      { cweId: 'CWE-20', description: 'CWE-20 *validation*' },
+      { cweId: 'CWE-79', description: '_output_ [context]' },
+    ];
+    const adp = [{ providerMetadata: { shortName: 'CISA-ADP' }, problemTypes: [{ descriptions }] }];
+    const http = createFetchMock([{ match: url, respond: Response.json({ containers: { adp } }) }]);
+    http.install();
+    try {
+      const result = await runToolContract(getSsvcTool, { cveIds: [cveId] });
+      expect(result.structuredContent).toMatchObject({
+        results: [{ cwes: descriptions, sourceUrl: url }],
+      });
+      const html = markdownHtml(contentText(result));
+      for (const { cweId, description } of descriptions) {
+        expect(html).toContain(cweId);
+        expect(html).toContain(description);
+      }
+      expect(html).toContain(`href="${url}">${url}</a>`);
+    } finally {
+      http.restore();
+    }
+  });
+
   it('separates failed fetches from confirmed misses and retries failures', async () => {
     await loadCatalog();
     const ids = ['CVE-2026-81000', 'CVE-2026-81001', 'CVE-2026-81002'];

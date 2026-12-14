@@ -24,6 +24,7 @@ import {
 import { buildKevFeedBody, KEV_RECORDS } from '../../../fixtures/kev-feed.js';
 import { DRIFTING_CATALOG_COUNT } from '../../../helpers/catalog-counts.js';
 import { contentText, firstText } from '../../../helpers/format-text.js';
+import { markdownHtml } from '../../../helpers/markdown-html.js';
 
 async function loadCatalog(extraRecords: unknown[] = []) {
   const http = createFetchMock([
@@ -497,6 +498,29 @@ describe('cisa_search_kev', () => {
   }, 20000);
 
   describe('zero-hit notice fragments', () => {
+    it.each(['vendorProject', 'product', 'nameContains'] as const)(
+      'echoes %s literally in both filters and notices',
+      async (key) => {
+        await loadCatalog([{ ...KEV_RECORDS[0], cveID: 'CVE-2026-55555', [key]: 'Maple *label*' }]);
+        const value = 'Maple *probe*';
+        const result = await runToolContract(searchKevTool, { [key]: value });
+        expect(result.structuredContent).toMatchObject({
+          results: [],
+          appliedFilters: { [key]: value },
+          notice: expect.stringContaining(`${key}=${value}`),
+        });
+        const html = markdownHtml(contentText(result));
+        expect(html.split(`${key}=${value}`)).toHaveLength(3);
+        if (key !== 'nameContains') {
+          expect(result.structuredContent).toHaveProperty(
+            'notice',
+            expect.stringContaining('Maple *label*'),
+          );
+          expect(html).toContain('Maple *label*');
+        }
+      },
+    );
+
     it('ranks exact vendor labels by distinct shared tokens, scope count, then label', async () => {
       await loadCatalog(
         ['Acme Maple Maple', 'Acmecorp', 'Blue Acme', 'Ácme-Maple', 'Zebra Maple'].map(

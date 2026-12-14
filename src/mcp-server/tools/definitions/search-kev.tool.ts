@@ -7,7 +7,6 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import {
   applyReadLimit,
   READ_INPUT_HARD_CEILING,
@@ -23,6 +22,11 @@ import {
   toKevRecordOutput,
   toKevRecordSummary,
 } from '@/mcp-server/schemas/kev-record.js';
+import {
+  renderAppliedFilters,
+  renderKevCatalog,
+  renderNotice,
+} from '@/mcp-server/schemas/render-enrichment.js';
 import { searchCursor } from '@/mcp-server/search-cursor.js';
 import {
   getKevCatalog,
@@ -179,18 +183,9 @@ export const searchKevTool = tool('cisa_search_kev', {
 
   enrichmentTrailer: {
     kevFreshness: { render: renderKevFreshness },
-    catalog: {
-      render: (catalog) =>
-        `**Catalog:** ${catalog.catalogVersion} (released ${catalog.dateReleased}, ${catalog.count} entries, fetched ${catalog.fetchedAt})`,
-    },
-    appliedFilters: {
-      render: (filters) => {
-        const entries = Object.entries(filters);
-        return entries.length === 0
-          ? '**Applied filters:** none'
-          : `**Applied filters:** ${entries.map(([key, value]) => `${key}=${value}`).join(', ')}`;
-      },
-    },
+    catalog: { render: renderKevCatalog },
+    appliedFilters: { render: renderAppliedFilters },
+    notice: { render: renderNotice },
     asOf: { label: 'As of' },
     snapshotCaveat: { label: 'Snapshot caveat' },
     summaryNote: { label: 'Detail' },
@@ -424,10 +419,10 @@ function zeroHitNotice(
     const value = filters[key];
     if (value === undefined) continue;
     const { scope, labels } = getKevCatalog().suggestLabels(key, value, filters, snapshot, asOf);
-    fragments.push(`${key}=${escapeMarkdownInline(value)} matches no entry on its own.`);
+    fragments.push(`${key}=${value} matches no entry on its own.`);
     fragments.push(
       labels.length
-        ? `${scope === 'filtered' ? 'Filtered' : 'Catalog-wide'} ${key} suggestions (entries per label): ${labels.map(({ label, count }) => `"${escapeMarkdownInline(label)}" (${formatCount(count)})`).join(', ')}.`
+        ? `${scope === 'filtered' ? 'Filtered' : 'Catalog-wide'} ${key} suggestions (entries per label): ${labels.map(({ label, count }) => `"${label}" (${formatCount(count)})`).join(', ')}.`
         : `No ${key} label shares a whole token ${scope === 'filtered' ? 'among entries matching the other filters' : 'across the catalog'}. Drop ${key} and try nameContains.`,
     );
   }

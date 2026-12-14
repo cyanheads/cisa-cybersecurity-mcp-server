@@ -16,6 +16,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import {
   applyReadLimit,
   READ_INPUT_HARD_CEILING,
@@ -23,6 +24,7 @@ import {
 } from '@/mcp-server/read-limits.js';
 import { KevFreshnessSchema, renderKevFreshness } from '@/mcp-server/schemas/kev-freshness.js';
 import { CveIdInputSchema, ISO_DATE_REGEX } from '@/mcp-server/schemas/kev-record.js';
+import { renderUrl } from '@/mcp-server/schemas/render-url.js';
 import { BOD_2604_BASIS, BOD_2604_CAVEAT, resolveBod2604Timeline } from '@/reference/bod-2604.js';
 import { CVE_ID_REGEX } from '@/reference/vulnerability-identifiers.js';
 import { getKevCatalog } from '@/services/kev-catalog/kev-catalog-service.js';
@@ -423,35 +425,31 @@ export const getSsvcTool = tool('cisa_get_ssvc', {
       );
       if (entry.exploitation || entry.automatable || entry.technicalImpact) {
         lines.push(
-          `**Decision points:** Exploitation ${entry.exploitation ?? 'not published'} · Automatable ${
-            entry.automatable ?? 'not published'
-          } · Technical Impact ${entry.technicalImpact ?? 'not published'}`,
+          `**Decision points:** Exploitation ${escapeMarkdownInline(entry.exploitation ?? 'not published')} · Automatable ${escapeMarkdownInline(
+            entry.automatable ?? 'not published',
+          )} · Technical Impact ${escapeMarkdownInline(entry.technicalImpact ?? 'not published')}`,
         );
       }
       if (entry.ssvcVersion || entry.ssvcTimestamp || entry.ssvcRole) {
         lines.push(
-          `**Published:** version ${entry.ssvcVersion ?? 'unknown'}, ${
-            entry.ssvcTimestamp ?? 'unknown timestamp'
-          }, role ${entry.ssvcRole ?? 'unknown'}`,
+          `**Published:** version ${escapeMarkdownInline(entry.ssvcVersion ?? 'unknown')}, ${escapeMarkdownInline(
+            entry.ssvcTimestamp ?? 'unknown timestamp',
+          )}, role ${escapeMarkdownInline(entry.ssvcRole ?? 'unknown')}`,
         );
       }
       if (entry.cvss) {
         lines.push(
-          `**CISA CVSS:** ${entry.cvss.baseScore} ${entry.cvss.baseSeverity} (v${entry.cvss.version}) \`${entry.cvss.vectorString}\``,
+          `**CISA CVSS:** ${entry.cvss.baseScore} ${escapeMarkdownInline(entry.cvss.baseSeverity)} (v${escapeMarkdownInline(entry.cvss.version)}) \`${entry.cvss.vectorString}\``,
         );
       }
       lines.push(
         `**CWEs:** ${
           entry.cwes.length > 0
-            ? /* The published description usually repeats the ID; drop the duplicate prefix. */
-              entry.cwes
-                .map(
-                  (cwe) =>
-                    `${cwe.cweId} — ${
-                      cwe.description.startsWith(cwe.cweId)
-                        ? cwe.description.slice(cwe.cweId.length).trim()
-                        : cwe.description
-                    }`,
+            ? entry.cwes
+                .map(({ cweId, description }) =>
+                  description.startsWith(`${cweId} `) || description === cweId
+                    ? escapeMarkdownInline(description)
+                    : `${cweId} — ${escapeMarkdownInline(description)}`,
                 )
                 .join('; ')
             : 'none published'
@@ -481,8 +479,8 @@ export const getSsvcTool = tool('cisa_get_ssvc', {
           `**Assignment agrees with the computed timeline:** ${entry.assignmentAgrees ? 'yes' : 'no'}`,
         );
       }
-      if (entry.guidance) lines.push(`**Guidance:** ${entry.guidance}`);
-      lines.push(`**Source:** ${entry.sourceUrl}`);
+      if (entry.guidance) lines.push(`**Guidance:** ${escapeMarkdownInline(entry.guidance)}`);
+      lines.push(`**Source:** ${renderUrl(entry.sourceUrl)}`);
       lines.push('');
     }
 

@@ -13,6 +13,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import {
   applyReadLimit,
   READ_INPUT_HARD_CEILING,
@@ -25,6 +26,8 @@ import {
   CveIdInputSchema,
   CweIdInputSchema,
 } from '@/mcp-server/schemas/kev-record.js';
+import { renderAppliedFilters, renderNotice } from '@/mcp-server/schemas/render-enrichment.js';
+import { renderUrl } from '@/mcp-server/schemas/render-url.js';
 import { searchCursor } from '@/mcp-server/search-cursor.js';
 import { SEVERITY_BANDS } from '@/reference/cvss.js';
 import { SECTOR_FILTER_VALUES } from '@/reference/sectors.js';
@@ -301,17 +304,11 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
 
   enrichmentTrailer: {
     kevFreshness: { render: renderKevFreshness },
-    appliedFilters: {
-      render: (filters) => {
-        const entries = Object.entries(filters);
-        return entries.length === 0
-          ? '**Applied filters:** none'
-          : `**Applied filters:** ${entries.map(([key, value]) => `${key}=${value}`).join(', ')}`;
-      },
-    },
+    appliedFilters: { render: renderAppliedFilters },
+    notice: { render: renderNotice },
     mirror: {
       render: (mirror) =>
-        `**Index:** ${mirror.documentCount} advisories, checkpoint ${mirror.checkpoint}, last refreshed ${mirror.lastRefreshedAt}`,
+        `**Index:** ${mirror.documentCount} advisories, checkpoint ${escapeMarkdownInline(mirror.checkpoint)}, last refreshed ${escapeMarkdownInline(mirror.lastRefreshedAt)}`,
     },
     sectorCoverage: { label: 'Sector coverage' },
     cvssCoverage: { label: 'CVSS coverage' },
@@ -613,18 +610,22 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
     lines.push('');
 
     for (const advisory of result.results) {
-      lines.push(`### ${advisory.advisoryId} — ${advisory.title}`);
+      lines.push(`### ${advisory.advisoryId} — ${escapeMarkdownInline(advisory.title)}`);
       lines.push(
-        `**Series:** ${advisory.series} · **Publisher category:** ${advisory.publisherCategory} · **Revision:** ${advisory.revision}`,
+        `**Series:** ${advisory.series} · **Publisher category:** ${escapeMarkdownInline(advisory.publisherCategory)} · **Revision:** ${escapeMarkdownInline(advisory.revision)}`,
       );
-      lines.push(`**Published:** ${advisory.published} · **Revised:** ${advisory.revised}`);
+      lines.push(
+        `**Published:** ${escapeMarkdownInline(advisory.published)} · **Revised:** ${escapeMarkdownInline(advisory.revised)}`,
+      );
       lines.push(
         `**Vendors (${advisory.vendorCount}):** ${
-          advisory.vendors.length > 0 ? advisory.vendors.join(', ') : 'none listed'
+          advisory.vendors.length > 0
+            ? advisory.vendors.map(escapeMarkdownInline).join(', ')
+            : 'none listed'
         } · **Products:** ${advisory.productCount}`,
       );
       lines.push(
-        `**CVEs (${advisory.cveCount}):** ${advisory.cves.length > 0 ? advisory.cves.join(', ') : 'none listed'}`,
+        `**CVEs (${advisory.cveCount}):** ${advisory.cves.length > 0 ? advisory.cves.map(escapeMarkdownInline).join(', ') : 'none listed'}`,
       );
       if (advisory.matchedCves) lines.push(`**Matched CVEs:** ${advisory.matchedCves.join(', ')}`);
       if (advisory.kevCves) {
@@ -636,17 +637,18 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
       }
       if (advisory.maxCvss) {
         lines.push(
-          `**Max CVSS:** ${advisory.maxCvss.score} ${advisory.maxCvss.severity} (v${advisory.maxCvss.version}${
+          `**Max CVSS:** ${advisory.maxCvss.score} ${advisory.maxCvss.severity} (v${escapeMarkdownInline(advisory.maxCvss.version)}${
             advisory.maxCvss.severityDerived ? ', band derived from the CVSS v2 scale' : ''
           })`,
         );
       }
       lines.push(
-        `**Sectors:** ${advisory.sectors.length > 0 ? advisory.sectors.join(', ') : 'no sector note'}`,
+        `**Sectors:** ${advisory.sectors.length > 0 ? advisory.sectors.map(escapeMarkdownInline).join(', ') : 'no sector note'}`,
       );
-      if (advisory.sectorsRaw) lines.push(`**Sector note (verbatim):** ${advisory.sectorsRaw}`);
-      lines.push(`**Web:** ${advisory.url} · **CSAF:** ${advisory.csafUrl}`);
-      lines.push(`**Attribution:** ${advisory.attribution}`);
+      if (advisory.sectorsRaw)
+        lines.push(`**Sector note (verbatim):** ${escapeMarkdownInline(advisory.sectorsRaw)}`);
+      lines.push(`**Web:** ${renderUrl(advisory.url)} · **CSAF:** ${renderUrl(advisory.csafUrl)}`);
+      lines.push(`**Attribution:** ${escapeMarkdownInline(advisory.attribution)}`);
       if (advisory.vendorAdvisories)
         lines.push(...renderVendorAdvisories(advisory.vendorAdvisories));
       lines.push('');

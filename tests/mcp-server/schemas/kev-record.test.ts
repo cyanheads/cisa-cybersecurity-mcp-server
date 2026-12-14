@@ -20,6 +20,7 @@ import { searchIcsAdvisoriesTool } from '@/mcp-server/tools/definitions/search-i
 import { searchKevTool } from '@/mcp-server/tools/definitions/search-kev.tool.js';
 import type { KevRecord } from '@/services/kev-catalog/types.js';
 import { DRIFTING_CATALOG_COUNT } from '../../helpers/catalog-counts.js';
+import { markdownHtml } from '../../helpers/markdown-html.js';
 
 describe('calendar date input filters', () => {
   const filters = [
@@ -229,6 +230,46 @@ describe('toMissingKevOutput', () => {
 });
 
 describe('renderKevRecord', () => {
+  it('keeps the Docker path, Check Point URL and labels literal in CommonMark', () => {
+    const url =
+      'https://support.checkpoint.com/results/sk/sk185033?_gl=1*1wqeqhc*_gcl_au*MTI1MzE5MjI2LjE3ODA5MzQ1NTM';
+    const record = {
+      ...RECORD,
+      shortDescription: 'Path \\DockerDesktop\\version-bin\\.',
+      vulnerabilityName: '*name*',
+      vendorProject: '*vendor*',
+      product: '*product*',
+      requiredAction: '*action*',
+      notesCommentary: '*note*',
+    };
+    const output = toKevRecordOutput(
+      {
+        ...record,
+        references: [
+          { kind: 'vendor', label: '*label*', url },
+          { kind: 'other', url: 'ftp://example.org/*ref*' },
+        ],
+      },
+      '2026-09-10',
+    );
+    const html = markdownHtml(renderKevRecord(output).join('\n'));
+    for (const field of [
+      'shortDescription',
+      'vulnerabilityName',
+      'vendorProject',
+      'product',
+      'requiredAction',
+      'notesCommentary',
+    ] as const) {
+      expect(output[field]).toBe(record[field]);
+      expect(html).toContain(record[field]);
+    }
+    expect(html).toContain(`*label*: <a href="${url}">${url}</a>`);
+    expect(html).toContain(`href="${record.kevUrl}">${record.kevUrl}</a>`);
+    expect(html).toContain('[other] ftp://example.org/*ref*');
+    expect(html).not.toContain('href="ftp:');
+  });
+
   it('renders every field the structured output carries', () => {
     const output = toKevRecordOutput(RECORD, '2026-09-10');
     const lines = renderKevRecord(output).join('\n');

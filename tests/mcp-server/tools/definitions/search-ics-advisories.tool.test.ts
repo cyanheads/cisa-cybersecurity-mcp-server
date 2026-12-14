@@ -50,6 +50,7 @@ import { buildTarGzResponse } from '../../../fixtures/tar.js';
 import { DRIFTING_CATALOG_COUNT } from '../../../helpers/catalog-counts.js';
 import { emittedOutputSchema, strictClientValidator } from '../../../helpers/emitted-schema.js';
 import { contentText, firstText } from '../../../helpers/format-text.js';
+import { markdownHtml } from '../../../helpers/markdown-html.js';
 
 const BASE_ENTRIES = [
   {
@@ -446,7 +447,9 @@ describe('cisa_search_ics_advisories', () => {
       results: [{ advisoryId: 'ICSA-25-100-02', vendorAdvisories }],
     });
     for (const { summary, url } of vendorAdvisories) {
-      expect(contentText(result)).toContain(`${summary}: <${url}>`);
+      expect(markdownHtml(contentText(result))).toContain(
+        `${summary}: <a href="${url}">${url}</a>`,
+      );
     }
 
     const handle = await getCsafMirror().mirrorInstance.raw();
@@ -701,6 +704,34 @@ UPDATE mirror_meta SET value = '3' WHERE key = 'ingest_content_version';
     beforeEach(async () => {
       await seedMirror();
     }, 30000);
+
+    it('echoes filters and zero-hit notices literally', async () => {
+      const result = await runToolContract(searchIcsAdvisoriesTool, { vendor: '*probe*' });
+      expect(result.structuredContent).toMatchObject({
+        results: [],
+        appliedFilters: { vendor: '*probe*' },
+        notice: expect.stringContaining('vendor=*probe*'),
+      });
+      expect(markdownHtml(contentText(result)).split('vendor=*probe*')).toHaveLength(3);
+    });
+
+    it('renders literal advisory labels, sector notes and link destinations', async () => {
+      const result = await runToolContract(searchIcsAdvisoriesTool, { limit: 1 });
+      const output = searchIcsAdvisoriesTool.output.parse(result.structuredContent);
+      const row = output.results[0]!;
+      Object.assign(row, {
+        title: '*title* #',
+        vendors: ['*vendor*'],
+        sectors: ['*sector*'],
+        sectorsRaw: '*note*',
+        url: 'https://example.org/*web*',
+        csafUrl: 'https://example.org/*csaf*',
+      });
+      const html = markdownHtml(firstText(searchIcsAdvisoriesTool.format?.(output)));
+      for (const value of [row.title, ...row.vendors, ...row.sectors, row.sectorsRaw])
+        expect(html).toContain(value);
+      for (const url of [row.url, row.csafUrl]) expect(html).toContain(`href="${url}">${url}</a>`);
+    });
 
     it('full-text search finds the matching advisory and content[]/structuredContent match', async () => {
       const ctx = createMockContext({ errors: searchIcsAdvisoriesTool.errors });

@@ -11,6 +11,8 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
+import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { renderUrl } from '@/mcp-server/schemas/render-url.js';
 import { CVE_ID_REGEX, CWE_ID_REGEX } from '@/reference/vulnerability-identifiers.js';
 import { daysBetween } from '@/services/kev-catalog/parse.js';
 import type { KevRecord } from '@/services/kev-catalog/types.js';
@@ -207,10 +209,12 @@ export function renderKevRecord(record: KevRecordOutput): string[] {
     return lines;
   }
 
-  lines.push(`**In KEV:** yes${record.vulnerabilityName ? ` — ${record.vulnerabilityName}` : ''}`);
+  lines.push(
+    `**In KEV:** yes${record.vulnerabilityName ? ` — ${escapeMarkdownInline(record.vulnerabilityName)}` : ''}`,
+  );
   if (record.vendorProject || record.product) {
     lines.push(
-      `**Vendor / product:** ${record.vendorProject ?? 'unknown'} / ${record.product ?? 'unknown'}`,
+      `**Vendor / product:** ${escapeMarkdownInline(record.vendorProject ?? 'unknown')} / ${escapeMarkdownInline(record.product ?? 'unknown')}`,
     );
   }
   if (record.dateAdded || record.dueDate) {
@@ -235,20 +239,22 @@ export function renderKevRecord(record: KevRecordOutput): string[] {
   if (record.forensicTriage) {
     lines.push(`**Forensic triage tier:** ${record.forensicTriage}`);
   }
-  if (record.shortDescription) lines.push(record.shortDescription);
-  if (record.requiredAction) lines.push(`**Required action:** ${record.requiredAction}`);
+  if (record.shortDescription) lines.push(escapeMarkdownInline(record.shortDescription));
+  if (record.requiredAction)
+    lines.push(`**Required action:** ${escapeMarkdownInline(record.requiredAction)}`);
   if (record.cwes) {
     lines.push(`**CWEs:** ${record.cwes.length > 0 ? record.cwes.join(', ') : 'none listed'}`);
   }
-  if (record.notesCommentary) lines.push(`**Notes:** ${record.notesCommentary}`);
+  if (record.notesCommentary)
+    lines.push(`**Notes:** ${escapeMarkdownInline(record.notesCommentary)}`);
   if (record.references && record.references.length > 0) {
     lines.push('**References:**');
     for (const reference of record.references) {
       lines.push(
-        `- [${reference.kind}] ${reference.label ? `${reference.label}: ` : ''}${reference.url}`,
+        `- [${reference.kind}] ${reference.label ? `${escapeMarkdownInline(reference.label)}: ` : ''}${renderUrl(reference.url)}`,
       );
     }
   }
-  if (record.kevUrl) lines.push(`**KEV catalog entry:** ${record.kevUrl}`);
+  if (record.kevUrl) lines.push(`**KEV catalog entry:** ${renderUrl(record.kevUrl)}`);
   return lines;
 }
