@@ -6,7 +6,6 @@
  * @module tests/mcp-server/schemas/advisory.test
  */
 
-import { execFileSync } from 'node:child_process';
 import { z } from '@cyanheads/mcp-ts-core';
 import { describe, expect, it } from 'vitest';
 import {
@@ -29,6 +28,7 @@ import {
 } from '@/mcp-server/schemas/advisory.js';
 import { normalizeAdvisory } from '@/services/csaf-mirror/normalize.js';
 import { FULL_ADVISORY, GROUPED_ADVISORY, SPARSE_ADVISORY } from '../../fixtures/csaf-documents.js';
+import { markdownHtml } from '../../helpers/markdown-html.js';
 
 describe('isEmptySection', () => {
   it('treats null and undefined as empty', () => {
@@ -146,14 +146,7 @@ describe('cvesNarrowingHint / renderOutlineCves', () => {
 describe('renderAdvisoryHeader', () => {
   it('renders note whitespace, blank lines, and Markdown syntax as source text', () => {
     const text = '  <b>workaround</b> \r\n\r\n- Keep it *patched*.\n';
-    const html = execFileSync(
-      'bun',
-      ['-e', 'process.stdout.write(Bun.markdown.html(await Bun.stdin.text()))'],
-      {
-        input: renderAdvisoryNotes([{ category: 'general', text }]).join('\n'),
-        encoding: 'utf8',
-      },
-    );
+    const html = markdownHtml(renderAdvisoryNotes([{ category: 'general', text }]).join('\n'));
     expect(html).toContain(
       '<strong>Text:</strong>   &lt;b&gt;workaround&lt;/b&gt; \r<br />\n\r<br />\n- Keep it *patched*.\n',
     );
@@ -183,16 +176,14 @@ describe('renderAdvisoryHeader', () => {
       renderAdvisoryAcknowledgments(doc.acknowledgments),
     ];
     for (const lines of sections) {
-      const html = execFileSync(
-        'bun',
-        ['-e', 'process.stdout.write(Bun.markdown.html(await Bun.stdin.text()))'],
-        { input: lines.join('\n'), encoding: 'utf8' },
-      );
+      const html = markdownHtml(lines.join('\n'));
       expect(html).toContain('&lt;b&gt;tag&lt;/b&gt; [brackets] *stars* _under_ `ticks` \\path');
       expect(html).not.toContain('<b>tag</b>');
     }
     const rendered = renderAdvisoryReferences(doc.references).join('\n');
-    expect(rendered).toContain('<https://example.com/path_(x)?q=%3Cliteral%3E&x=1>');
+    expect(markdownHtml(rendered)).toContain(
+      'href="https://example.com/path_(x)?q=%3Cliteral%3E&amp;x=1"',
+    );
     expect(doc.advisory.title).toBe(literal);
   });
   it('renders identity, dates, and attribution', () => {
@@ -211,13 +202,9 @@ describe('renderAdvisorySummary', () => {
   it('retains literal setext markers in upstream prose', () => {
     const summary = { sectors: [], summaryText: 'Literal heading\n====' };
     const markdown = renderAdvisorySummary(summary).join('\n');
-    const html = execFileSync(
-      'bun',
-      ['-e', 'process.stdout.write(Bun.markdown.html(await Bun.stdin.text()))'],
-      { input: markdown, encoding: 'utf8' },
-    );
+    const html = markdownHtml(markdown);
     expect(html).not.toContain('<h1>');
-    expect(html).toContain('Literal heading\n====');
+    expect(html).toContain('Literal heading<br />\n====');
     expect(summary.summaryText).toBe('Literal heading\n====');
   });
   it('retains literal ordered-list markers in upstream prose', () => {
@@ -225,11 +212,7 @@ describe('renderAdvisorySummary', () => {
       sectors: [],
       summaryText: 'Steps:\n\n1. <LABEL>\n2) value',
     }).join('\n');
-    const html = execFileSync(
-      'bun',
-      ['-e', 'process.stdout.write(Bun.markdown.html(await Bun.stdin.text()))'],
-      { input: markdown, encoding: 'utf8' },
-    );
+    const html = markdownHtml(markdown);
     expect(html).not.toContain('<ol>');
     expect(html).toContain('1. &lt;LABEL&gt;');
     expect(html).toContain('2) value');
@@ -251,6 +234,13 @@ describe('renderAdvisorySummary', () => {
 });
 
 describe('renderAdvisoryProducts', () => {
+  it('keeps backticks inside a product ID code span', () => {
+    const doc = normalizeAdvisory(FULL_ADVISORY, '2026/icsa-26-260-07.json')!;
+    doc.products.vendors[0]!.products[0]!.versions[0]!.productId = '`abc``';
+    expect(markdownHtml(renderAdvisoryProducts(doc.products).join('\n'))).toContain(
+      '<code>`abc``</code>',
+    );
+  });
   it('renders vendor/product/version rows with the CSAFPID token', () => {
     const doc = normalizeAdvisory(FULL_ADVISORY, '2026/icsa-26-260-07.json');
     if (!doc) throw new Error('expected a normalized document');
@@ -276,6 +266,19 @@ describe('renderAdvisoryProducts', () => {
 });
 
 describe('renderAdvisoryVulnerabilities', () => {
+  it.each([0, 2])('reports an empty selection from %i published scores', (publishedScoreCount) => {
+    const doc = normalizeAdvisory(FULL_ADVISORY, '2026/icsa-26-260-07.json')!;
+    const parsed = AdvisoryVulnerabilitySchema.parse({
+      ...doc.vulnerabilities[0],
+      scores: [],
+      publishedScoreCount,
+    });
+    const text = renderAdvisoryVulnerabilities([parsed]).join('\n');
+    expect(text).toContain(`**Published scores before selection:** ${publishedScoreCount}`);
+    expect(text).toContain(publishedScoreCount ? 'none matching' : 'none published');
+    expect(text).not.toContain(publishedScoreCount ? 'none published' : 'none matching');
+  });
+
   it('validates old rows without the new arrays and renders them identically to empty arrays', () => {
     const doc = normalizeAdvisory(FULL_ADVISORY, '2026/icsa-26-260-07.json')!;
     const { flags: _flags, threats: _threats, ...legacy } = doc.vulnerabilities[0]!;
@@ -290,13 +293,13 @@ describe('renderAdvisoryVulnerabilities', () => {
   it('renders resolved applicability and unresolved references while escaping threat details', () => {
     const doc = normalizeAdvisory(GROUPED_ADVISORY, '2026/icsa-26-260-07.json')!;
     const parsed = doc.vulnerabilities.map((entry) => AdvisoryVulnerabilitySchema.parse(entry));
-    const text = renderAdvisoryVulnerabilities(parsed).join('\n');
+    const text = markdownHtml(renderAdvisoryVulnerabilities(parsed).join('\n'));
     expect(text).toContain('Fix &lt;component&gt; → D, A, B, C (groups: second, missing, first)');
     expect(text).toContain(
-      '**Flag (component\\_not\\_present):** A, B, C (groups: second, missing, first)',
+      '<strong>Flag (component_not_present):</strong> A, B, C (groups: second, missing, first)',
     );
     expect(text).toContain(
-      '**Threat (impact):** No &lt;component&gt; or \\*execution\\*. → D, A, B, C',
+      '<strong>Threat (impact):</strong> No &lt;component&gt; or *execution*. → D, A, B, C',
     );
     expect(parsed[0]?.threats?.[0]?.details).toBe('No <component> or *execution*.');
   });
@@ -307,11 +310,7 @@ describe('renderAdvisoryVulnerabilities', () => {
       'where <LABEL> certificate <LABEL> <install_dir> <b>tag</b> [x] *stars* _under_ `ticks` \\path';
     doc.vulnerabilities[0]!.remediations[0]!.details = details;
     const markdown = renderAdvisoryVulnerabilities(doc.vulnerabilities).join('\n');
-    const html = execFileSync(
-      'bun',
-      ['-e', 'process.stdout.write(Bun.markdown.html(await Bun.stdin.text()))'],
-      { input: markdown, encoding: 'utf8' },
-    );
+    const html = markdownHtml(markdown);
     expect(html).toContain('&lt;LABEL&gt;');
     expect(html).not.toContain('<LABEL>');
     expect(html).toContain('&lt;b&gt;tag&lt;/b&gt;');
@@ -325,7 +324,7 @@ describe('renderAdvisoryVulnerabilities', () => {
     expect(lines).toContain('CVE-2026-12345');
     expect(lines).toContain('CWE-20');
     expect(lines).toContain('9.8 CRITICAL');
-    expect(lines).toContain('vendor\\_fix');
+    expect(markdownHtml(lines)).toContain('vendor_fix');
     expect(lines).toContain('known_affected CSAFPID-0001');
   });
 
@@ -338,6 +337,23 @@ describe('renderAdvisoryVulnerabilities', () => {
 });
 
 describe('renderAdvisoryRevisions / renderAdvisoryReferences / renderAdvisoryAcknowledgments', () => {
+  it('keeps literal references once, with original labels and usable web destinations', () => {
+    const urls = [
+      '  https://example.org/*path*  ',
+      'mailto:a@example.org',
+      '<LABEL>',
+      'https://example.org/<id>',
+    ];
+    const references = urls.map((url) => ({ category: 'external', url, summary: '*see*' }));
+    const html = markdownHtml(renderAdvisoryReferences(references).join('\n'));
+    expect(html).toContain('href="https://example.org/*path*">  https://example.org/*path*  </a>');
+    expect(html.match(/mailto:a@example.org/g)).toHaveLength(1);
+    expect(html).toContain('*see*: &lt;LABEL&gt;');
+    expect(html).toContain(
+      'href="https://example.org/%3Cid%3E">https://example.org/&lt;id&gt;</a>',
+    );
+    expect(references.map(({ url }) => url)).toEqual(urls);
+  });
   it('renders revision history entries', () => {
     const doc = normalizeAdvisory(FULL_ADVISORY, '2026/icsa-26-260-07.json');
     if (!doc) throw new Error('expected a normalized document');

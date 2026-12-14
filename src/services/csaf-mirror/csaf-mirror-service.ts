@@ -873,7 +873,7 @@ export class CsafMirrorService {
     return JSON.parse(row.document) as NormalizedAdvisory;
   }
 
-  /** Find every indexed canonical ID in the family of a validated exact miss. */
+  /** Find the other indexed canonical IDs sharing this normalized advisory's base. */
   async getAdvisorySiblingIds(advisoryId: string): Promise<string[]> {
     const handle = await this.store.raw();
     const base = advisoryIdBase(advisoryId);
@@ -883,7 +883,9 @@ export class CsafMirrorService {
         `SELECT advisoryId FROM ${ADVISORIES_TABLE} WHERE advisoryId GLOB ? ORDER BY advisoryId`,
       )
       .all(`${base}*`);
-    return rows.map((row) => row.advisoryId).filter((id) => ADVISORY_ID_PATTERN.test(id));
+    return rows
+      .map((row) => row.advisoryId)
+      .filter((id) => id !== advisoryId && ADVISORY_ID_PATTERN.test(id));
   }
 
   /**

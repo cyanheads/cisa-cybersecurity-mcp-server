@@ -5,7 +5,7 @@
  *
  * Nothing about reading an advisory through a resource template makes a 1.38 MB,
  * 585-product document cheaper to hand back whole, and a resource client has no
- * `sections`, `cves`, or `productIds` parameter to opt out with — so a caller who lands on the
+ * section or product selectors to opt out with — so a caller who lands on the
  * outline arm follows up with `cisa_get_advisory` to name the sections, or the
  * vulnerability CVE IDs, it needs. The outline lists both.
  * @module mcp-server/resources/definitions/ics-advisory.resource
@@ -110,12 +110,14 @@ export const icsAdvisoryResource = resource('cisa://advisory/{advisoryId}', {
     }
 
     const { advisoryId } = params;
-    const doc = await mirror.getAdvisory(advisoryId);
+    const [doc, siblingIds] = await Promise.all([
+      mirror.getAdvisory(advisoryId),
+      mirror.getAdvisorySiblingIds(advisoryId),
+    ]);
     if (!doc) {
       const index = await mirror.state();
-      const siblings = await mirror.getAdvisorySiblingIds(advisoryId);
-      const siblingHint = siblings.length
-        ? ` Indexed IDs with the same base: ${siblings.join(', ')}.`
+      const siblingHint = siblingIds.length
+        ? ` Indexed IDs with the same base: ${siblingIds.join(', ')}.`
         : '';
       throw ctx.fail(
         'advisory_not_found',
@@ -128,6 +130,7 @@ export const icsAdvisoryResource = resource('cisa://advisory/{advisoryId}', {
       );
     }
 
+    const siblings = siblingIds.length ? { siblingIds } : {};
     const result = outlineOnOverflow(doc as unknown as Record<string, unknown>, {
       budget: ADVISORY_OUTLINE_BUDGET,
       extract: () => extractAdvisorySections(doc),
@@ -145,11 +148,12 @@ export const icsAdvisoryResource = resource('cisa://advisory/{advisoryId}', {
       const hint = cvesNarrowingHint(outline.sections, ADVISORY_OUTLINE_BUDGET);
       return {
         ...outline,
+        ...siblings,
         advisory: doc.advisory,
         outlineNotice: `Advisory too large to inline against a ${ADVISORY_OUTLINE_BUDGET}-byte budget; this is its section outline. Call cisa_get_advisory with advisoryId "${advisoryId}" and sections naming the sections you need${example}. A selection returns whatever it names, so sum the listed sizes before requesting several.${hint ? ` ${hint}` : ''}`,
       };
     }
-    return result;
+    return { ...result, ...siblings };
   },
 
   /* Listing and completion degrade to empty on an unopenable index: a throw here

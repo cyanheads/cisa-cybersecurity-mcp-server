@@ -11,7 +11,8 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
-import { escapeMarkdownInline, markdownLink, OUTLINE_VARIANT } from '@cyanheads/mcp-ts-core/utils';
+import { escapeMarkdownInline, OUTLINE_VARIANT } from '@cyanheads/mcp-ts-core/utils';
+import { renderUrl } from '@/mcp-server/schemas/render-url.js';
 import {
   ADVISORY_ID_PATTERN,
   advisoryIdDate,
@@ -44,7 +45,7 @@ export const ADVISORY_SECTIONS = [
 ] as const;
 
 /**
- * Serialized-byte budget above which the outline replaces the document. A helper
+ * Estimated size budget (serialized UTF-16 code units) above which the outline replaces the document. A helper
  * argument rather than an env var: a deploy-tunable threshold would drift the
  * response *shape* across environments. Shared so the tool and the resource
  * overflow at exactly the same point.
@@ -94,7 +95,7 @@ export const AdvisoryProductsSchema = z
       .boolean()
       .optional()
       .describe(
-        'True when productIds selects only requested definitions; whole-document totals are retained.',
+        'True when productIds or productQuery selects definitions. Totals describe the whole advisory.',
       ),
     productCount: z.number().int().describe('Flattened product entries in the whole product tree.'),
     vendors: z
@@ -172,14 +173,12 @@ export const AdvisoryProductsSchema = z
       .boolean()
       .optional()
       .describe(
-        'True only on a copy stored by an older index build that capped product rows; the index re-ingests on its next start and then returns every row. Absent otherwise.',
+        'True only on a copy stored by an older index build that capped product rows. Coverage remains incomplete until re-ingest. Absent otherwise.',
       ),
     shownProducts: z
       .number()
       .int()
-      .describe(
-        'Product definitions returned — equal to productCount except under productIds selection or on a legacy truncated copy.',
-      ),
+      .describe('Number of product definitions returned after selection or legacy truncation.'),
   })
   .describe('Affected products, flattened from the CSAF product tree.');
 
@@ -216,6 +215,13 @@ export const AdvisoryVulnerabilitySchema = z
       .string()
       .optional()
       .describe('The unambiguous CVSS v4 vector from a FIRST calculator reference, when present.'),
+    publishedScoreCount: z
+      .number()
+      .int()
+      .optional()
+      .describe(
+        'Number of CVSS scores for this entry before product selection. Present on product-scoped reads.',
+      ),
     scores: z
       .array(
         z
@@ -233,7 +239,9 @@ export const AdvisoryVulnerabilitySchema = z
           })
           .describe('One CVSS score.'),
       )
-      .describe('CVSS scores. Empty on the 431 vulnerability objects that carry none.'),
+      .describe(
+        'CVSS scores. When productScoped is true, only scores matching selected products appear.',
+      ),
     remediations: z
       .array(
         z
@@ -348,6 +356,9 @@ export const AdvisoryAcknowledgmentSchema = z
  */
 export const AdvisoryOutlineSectionSchema = OUTLINE_VARIANT.shape.sections.element
   .extend({
+    bytes: OUTLINE_VARIANT.shape.sections.element.shape.bytes.describe(
+      'Estimated byte size measured in UTF-16 code units of serialized JSON. The encoded response size can differ.',
+    ),
     cves: z
       .array(z.string().describe('One CVE identifier.'))
       .optional()
@@ -355,7 +366,7 @@ export const AdvisoryOutlineSectionSchema = OUTLINE_VARIANT.shape.sections.eleme
         'On the vulnerabilities section only: the CVE IDs it holds, in document order. Pass any of them in cves to cisa_get_advisory to read just those entries.',
       ),
   })
-  .describe('One section this advisory carries, with its serialized byte size.');
+  .describe('One section this advisory carries, with its estimated byte size.');
 
 type OutlineSection = z.infer<typeof AdvisoryOutlineSectionSchema>;
 
@@ -365,6 +376,15 @@ type OutlineSection = z.infer<typeof AdvisoryOutlineSectionSchema>;
  * its miss arm; the resource throws on a miss, so it uses the shape as-is.
  */
 export const AdvisoryDocumentOutputShape = {
+  siblingIds: z
+    .array(
+      z
+        .string()
+        .regex(ADVISORY_ID_PATTERN)
+        .describe('Another indexed advisory ID with the same base.'),
+    )
+    .optional()
+    .describe('Other indexed IDs sharing this base, in ID order. Omitted when there are none.'),
   kind: z
     .enum(['full', 'outline'])
     .optional()
@@ -394,7 +414,7 @@ export const AdvisoryDocumentOutputShape = {
     .array(AdvisoryOutlineSectionSchema)
     .optional()
     .describe(
-      'Outline arm — the sections available, largest first, with their byte sizes and, for vulnerabilities, its CVE IDs.',
+      'Outline arm — sections in descending order of estimated byte size, with CVE IDs on vulnerabilities.',
     ),
   outlineNotice: OUTLINE_VARIANT.shape.notice
     .optional()
@@ -478,17 +498,6 @@ type Revision = z.infer<typeof AdvisoryRevisionSchema>;
 type Reference = z.infer<typeof AdvisoryReferenceSchema>;
 type Acknowledgment = z.infer<typeof AdvisoryAcknowledgmentSchema>;
 
-/** Escape upstream strings only in the Markdown projection; stored strings stay verbatim. */
-function literalText(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/[\\`*_{}[\]|~]/g, '\\$&')
-    .replace(/^([\t ]*)([#+.=-])/gm, '$1\\$2')
-    .replace(/^([\t ]*\d+)([.)])(?=[\t ])/gm, '$1\\$2');
-}
-
 /** Project nested advisory fields to literal Markdown, retaining usable URL destinations. */
 function literalFields<T>(value: T, key = ''): T {
   if (typeof value === 'string') {
@@ -504,9 +513,7 @@ function literalFields<T>(value: T, key = ''): T {
       return `${fence}${padding}${value}${padding}${fence}` as T;
     }
     return (
-      key === 'url' || key === 'csafUrl'
-        ? `<${value.replace(/[<>\\\s]/g, (char) => encodeURIComponent(char))}>`
-        : literalText(value)
+      key === 'url' || key === 'csafUrl' ? renderUrl(value) : escapeMarkdownInline(value)
     ) as T;
   }
   if (Array.isArray(value)) return value.map((item) => literalFields(item)) as T;
@@ -568,12 +575,14 @@ export function renderAdvisoryProducts(products: Products): string[] {
     `**Vendors:** ${products.vendorCount} · **Products:** ${products.productCount} · **Shown:** ${products.shownProducts}`,
     `**Truncated:** ${
       products.truncated
-        ? 'yes — this copy was stored by an older index build that capped product rows; the index re-ingests every advisory on its next start, after which all rows are returned'
+        ? 'yes — an older index capped the stored product rows. Coverage remains incomplete until re-ingest.'
         : 'no'
     }`,
   ];
   if (products.selected)
-    lines.push('**Selected:** requested product IDs only; totals describe the whole advisory.');
+    lines.push(
+      '**Selected:** matching product definitions only. Totals describe the whole advisory.',
+    );
   for (const vendor of products.vendors) {
     lines.push(`### ${vendor.name}`);
     for (const product of vendor.products) {
@@ -627,8 +636,14 @@ export function renderAdvisoryVulnerabilities(vulnerabilities: Vulnerability[]):
         `**CWE:** ${vulnerability.cweId ?? 'unknown'} ${vulnerability.cweName ?? ''}`.trim(),
       );
     }
+    if (vulnerability.publishedScoreCount !== undefined)
+      lines.push(`**Published scores before selection:** ${vulnerability.publishedScoreCount}`);
     if (vulnerability.scores.length === 0) {
-      lines.push('**Scores:** none published for this entry');
+      lines.push(
+        vulnerability.publishedScoreCount
+          ? '**Scores:** none matching the selected products'
+          : '**Scores:** none published for this entry',
+      );
     } else {
       for (const score of vulnerability.scores) {
         lines.push(
@@ -699,13 +714,7 @@ export function renderAdvisoryRevisions(revisions: Revision[]): string[] {
 
 function renderReferenceLink(summary: string | undefined, url: string): string {
   const label = summary === undefined ? '' : `${escapeMarkdownInline(summary)}: `;
-  const destination = url.trim();
-  const protocol = URL.parse(destination)?.protocol;
-  if (protocol !== 'http:' && protocol !== 'https:') {
-    return `${label}${escapeMarkdownInline(url)}`;
-  }
-  const link = destination === url ? literalFields(url, 'url') : markdownLink(url, destination);
-  return `${label}${link}`;
+  return `${label}${renderUrl(url)}`;
 }
 
 /** Render the references block. */

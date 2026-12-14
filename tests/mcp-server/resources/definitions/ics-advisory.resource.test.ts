@@ -73,6 +73,43 @@ describe('cisa://advisory/{advisoryId} resource', () => {
     expect((error as McpError).data).toMatchObject({ reason: 'mirror_not_ready', retryable: true });
   });
 
+  it('returns siblings on full and outline hits without changing section measurements', async () => {
+    const base = 'ICSA-26-003-01';
+    const revision = `${base}A`;
+    await seedMirror([
+      {
+        name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-003-01.json',
+        data: JSON.stringify(buildOversizedAdvisory(base)),
+      },
+      {
+        name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-003-01a.json',
+        data: JSON.stringify(sparseAdvisoryAs(revision, '2026-01-03T00:00:00.000000Z')),
+      },
+    ]);
+    const read = async (advisoryId: string) =>
+      advisoryOutput.parse(
+        await icsAdvisoryResource.handler(
+          advisoryParams.parse({ advisoryId }),
+          createMockContext(),
+        ),
+      );
+    expect(await read('icsa-26-003-01a.json')).toMatchObject({
+      kind: 'full',
+      advisory: { advisoryId: revision },
+      siblingIds: [base],
+    });
+    const outline = await read(base);
+    expect(outline).toMatchObject({
+      kind: 'outline',
+      advisory: { advisoryId: base },
+      siblingIds: [revision],
+    });
+    const doc = await getCsafMirror().getAdvisory(base);
+    const section = outline.sections?.find(({ name }) => name === 'vulnerabilities');
+    expect(section?.bytes).toBe(JSON.stringify(doc?.vulnerabilities).length);
+    expect(section?.cves).toHaveLength(40);
+  });
+
   it('keeps the same scoped vulnerability fields through the resource output schema', async () => {
     await seedMirror([
       {
@@ -147,6 +184,7 @@ describe('cisa://advisory/{advisoryId} resource', () => {
       const params = advisoryParams.parse({ advisoryId: 'ICSA-26-260-07' });
       const result = await icsAdvisoryResource.handler(params, ctx);
       expect(result.advisory?.advisoryId).toBe('ICSA-26-260-07');
+      expect(result).not.toHaveProperty('siblingIds');
       expect(result.vulnerabilities?.[0]?.cve).toBe('CVE-2026-12345');
     });
 

@@ -41,8 +41,12 @@ import {
   renderOutlineCves,
 } from '@/mcp-server/schemas/advisory.js';
 import { CveIdInputSchema } from '@/mcp-server/schemas/kev-record.js';
+import { scopeEvidence, selectProducts } from '@/mcp-server/tools/advisory-selection.js';
 import { getCsafMirror } from '@/services/csaf-mirror/csaf-mirror-service.js';
 import type { NormalizedAdvisory } from '@/services/csaf-mirror/types.js';
+
+const LIMITED_PRODUCTS =
+  'This older index copy is incomplete. Selection covers only stored definitions. Request sections ["advisory"] with just the advisory ID to get the source CSAF link, or retry after a full re-ingest.';
 
 const MISS_GUIDANCE =
   'No advisory with that ID is in the index. IDs look like ICSA-26-260-07 or ICSMA-26-253-02, with an optional revision suffix. Call cisa_search_ics_advisories to find the right ID, or cisa_list_reference with topic advisory_id_formats for the format.';
@@ -50,7 +54,7 @@ const MISS_GUIDANCE =
 export const getAdvisoryTool = tool('cisa_get_advisory', {
   title: 'cisa_get_advisory',
   description:
-    'Read one CISA industrial control system advisory: product definitions and relationship component references; per-CVE CVSS score, vector, and CWE; vendor remediations, flags, and threats; document notes; sectors; and revision history. Large advisories return a section outline with byte sizes and vulnerability CVE IDs. Re-call with sections, cves for named vulnerabilities, or productIds for exact product definitions referenced by vulnerability status, scores, remediations, flags, or threats. Product IDs are case-sensitive; relationship selection does not expand components. Every response carries source URLs and attribution. Find advisory IDs with cisa_search_ics_advisories.',
+    'Read one CISA industrial control system advisory with product definitions, relationship references, per-CVE CVSS scores, vectors and CWE, vendor remediations, flags, threats, document notes, sectors and revision history. Large advisories return a section outline with estimated byte sizes and CVE IDs. Re-call with sections or cves for named vulnerabilities. Select definitions with a literal productQuery or exact case-sensitive productIds from product status, scores, remediations, flags or threats. When returning vulnerabilities, either selector narrows that evidence to matching products. Relationships do not expand components. Every hit includes source URLs, attribution and any indexed sibling IDs. Find advisory IDs with cisa_search_ics_advisories.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
 
   input: z.object({
@@ -61,7 +65,7 @@ export const getAdvisoryTool = tool('cisa_get_advisory', {
       .array(z.enum(ADVISORY_SECTIONS).describe('One section name, as the outline reports it.'))
       .optional()
       .describe(
-        'Sections to return. Omit for the whole document, or for its outline when the document overflows the inline budget.',
+        'Sections to return. Omit or pass [] for the sections implied by your selectors, or without selectors for the whole advisory or its outline.',
       ),
     cves: z
       .array(
@@ -83,18 +87,34 @@ export const getAdvisoryTool = tool('cisa_get_advisory', {
       )
       .optional()
       .describe(
-        'Narrow products to these IDs from vulnerability status, score, remediation, flag, or threat references. Alone selects products; combined with cves selects both sections. Explicit sections must include products.',
+        'Select exact IDs from vulnerability status, scores, remediations, flags or threats. Selects products and, with cves, vulnerabilities. Explicit sections must include products. All IDs must exist before productQuery narrows the selection.',
+      ),
+    productQuery: z
+      .string()
+      .trim()
+      .min(2)
+      .optional()
+      .describe(
+        'Literal case-insensitive substring of product names, full definition names or identification helper string values, at least two characters after trimming. Intersects with productIds. Selects products and, with cves, vulnerabilities. Explicit sections must include products.',
       ),
   }),
 
   output: z.object({
     found: z.boolean().describe('Whether an advisory with that ID is in the index.'),
     ...AdvisoryDocumentOutputShape,
+    productScoped: z
+      .literal(true)
+      .optional()
+      .describe('Present when vulnerability evidence is limited to selected products.'),
+    productScopeNotice: z
+      .string()
+      .optional()
+      .describe('Evidence excluded by product selection and how to retrieve it.'),
     guidance: z
       .string()
       .optional()
       .describe(
-        'What to do instead, present when found is false: indexed IDs with the same base, if any, how current the index is, and whether the advisory may be newer than it.',
+        'On a miss, indexed IDs with the same base, index freshness and whether the advisory may be newer. On a product selection from a capped copy, coverage limits and how to check the source.',
       ),
     indexCheckpoint: z
       .string()
@@ -118,14 +138,28 @@ export const getAdvisoryTool = tool('cisa_get_advisory', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'productIds is nonempty but explicit sections omits products.',
       recovery:
-        'Add "products" to sections, or omit sections so productIds selects its target section.',
+        'Add "products" to sections and include "vulnerabilities" if using cves, or omit sections to select both targets automatically when combined.',
+    },
+    {
+      reason: 'product_query_needs_products_section',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'productQuery is set but explicit sections omits products.',
+      recovery:
+        'Add "products" to sections and include "vulnerabilities" if using cves, or omit sections to select both targets automatically when combined.',
+    },
+    {
+      reason: 'no_matching_product',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'No stored definition matches productQuery within the selected product IDs or advisory.',
+      recovery:
+        'Broaden productQuery or remove productIds. To inspect all definitions, request sections ["products"] without productQuery, productIds or cves.',
     },
     {
       reason: 'unknown_product_id',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'productIds names an ID with no definition in this advisory.',
+      when: 'productIds names an ID with no stored definition in this advisory.',
       recovery:
-        'Use exact case-sensitive IDs from vulnerability product status, scores, remediations, flags, or threats, or request sections ["products"] without productIds to see all defined products. Upstream references may lack definitions.',
+        'Use exact case-sensitive IDs from vulnerability product status, scores, remediations, flags, or threats, or request sections ["products"] without productIds, productQuery or cves to see all defined products. Upstream references may lack definitions.',
     },
     {
       reason: 'mirror_busy',
@@ -162,26 +196,27 @@ export const getAdvisoryTool = tool('cisa_get_advisory', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'cves is set but sections does not include "vulnerabilities", so there is nothing for cves to narrow.',
       recovery:
-        'Add "vulnerabilities" to sections, or omit sections so cves selects the vulnerabilities section on its own.',
+        'Add "vulnerabilities" to sections, or omit sections to select vulnerabilities and any requested products.',
     },
     {
       reason: 'unknown_cve',
       code: JsonRpcErrorCode.ValidationError,
       when: 'A cves entry names a CVE this advisory does not cover.',
       recovery:
-        'Call this tool without cves to see which CVE IDs the advisory holds — the outline lists them — then pass only those; to find the advisory that covers a CVE, call cisa_search_ics_advisories with cve.',
+        'Call this tool without cves, productIds, productQuery or sections to see which CVE IDs the advisory holds — the outline lists them — then pass only those. To find the advisory that covers a CVE, call cisa_search_ics_advisories with cve.',
     },
   ],
 
   async handler(input, ctx) {
-    const cves = input.cves && input.cves.length > 0 ? [...new Set(input.cves)] : undefined;
-    const productIds = input.productIds?.length ? [...new Set(input.productIds)] : undefined;
+    const cves = input.cves?.length ? new Set(input.cves) : undefined;
+    const productIds = input.productIds?.length ? new Set(input.productIds) : undefined;
+    const selectingProducts = !!(productIds || input.productQuery);
     const requested =
       input.sections && input.sections.length > 0
         ? input.sections
-        : cves || productIds
+        : cves || selectingProducts
           ? [
-              ...(productIds ? ['products' as const] : []),
+              ...(selectingProducts ? ['products' as const] : []),
               ...(cves ? ['vulnerabilities' as const] : []),
             ]
           : undefined;
@@ -189,6 +224,12 @@ export const getAdvisoryTool = tool('cisa_get_advisory', {
       throw ctx.fail(
         'product_ids_need_products_section',
         `productIds narrows products, but sections requests only ${requested.join(', ')}.`,
+      );
+    }
+    if (input.productQuery && requested && !requested.includes('products')) {
+      throw ctx.fail(
+        'product_query_needs_products_section',
+        `productQuery narrows products, but sections requests only ${requested.join(', ')}.`,
       );
     }
     if (cves && requested && !requested.includes('vulnerabilities')) {
@@ -217,12 +258,14 @@ export const getAdvisoryTool = tool('cisa_get_advisory', {
     }
 
     const { advisoryId } = input;
-    const doc = await mirror.getAdvisory(advisoryId);
+    const [doc, siblingIds] = await Promise.all([
+      mirror.getAdvisory(advisoryId),
+      mirror.getAdvisorySiblingIds(advisoryId),
+    ]);
     if (!doc) {
       const index = await mirror.state();
-      const siblings = await mirror.getAdvisorySiblingIds(advisoryId);
-      const siblingHint = siblings.length
-        ? ` Indexed IDs with the same base: ${siblings.join(', ')}.`
+      const siblingHint = siblingIds.length
+        ? ` Indexed IDs with the same base: ${siblingIds.join(', ')}.`
         : '';
       ctx.log.info('Advisory not in the index', { advisoryId });
       return {
@@ -233,6 +276,12 @@ export const getAdvisoryTool = tool('cisa_get_advisory', {
       };
     }
 
+    const limited = selectingProducts && doc.products.truncated;
+    const hit = {
+      found: true,
+      ...(siblingIds.length && { siblingIds }),
+      ...(limited && { guidance: LIMITED_PRODUCTS }),
+    };
     if (requested) {
       const available = presentSections(doc);
       const missing = requested.filter((section) => !available.includes(section));
@@ -245,6 +294,7 @@ export const getAdvisoryTool = tool('cisa_get_advisory', {
       const selected = selectSections(doc as unknown as Record<string, unknown>, [...requested], {
         alwaysKeep: ['advisory'],
       }) as Partial<NormalizedAdvisory>;
+      const recovery = limited ? { recovery: { hint: LIMITED_PRODUCTS } } : undefined;
       if (productIds) {
         const defined = new Set(
           doc.products.vendors.flatMap((vendor) =>
@@ -253,48 +303,47 @@ export const getAdvisoryTool = tool('cisa_get_advisory', {
             ),
           ),
         );
-        const unknown = productIds.filter((id) => !defined.has(id));
-        if (unknown.length)
+        const unknown = productIds.difference(defined);
+        if (unknown.size)
           throw ctx.fail(
             'unknown_product_id',
-            `${advisoryId} has no definition for ${unknown.join(', ')}.`,
+            `${advisoryId} has no ${limited ? 'stored ' : ''}definition for ${[...unknown].join(', ')}.`,
+            recovery,
           );
-        const wanted = new Set(productIds);
-        const vendors = doc.products.vendors
-          .map((vendor) => ({
-            ...vendor,
-            products: vendor.products
-              .map((product) => ({
-                ...product,
-                versions: product.versions.filter((version) => wanted.has(version.productId)),
-              }))
-              .filter((product) => product.versions.length > 0),
-          }))
-          .filter((vendor) => vendor.products.length > 0);
-        selected.products = {
-          ...doc.products,
-          vendors,
-          selected: true,
-          shownProducts: vendors.reduce(
-            (count, vendor) =>
-              count + vendor.products.reduce((sum, product) => sum + product.versions.length, 0),
-            0,
-          ),
-        };
       }
       if (cves) {
         const covered = new Set(advisoryCves(doc));
-        const unknown = cves.filter((cve) => !covered.has(cve));
-        if (unknown.length > 0) {
+        const unknown = cves.difference(covered);
+        if (unknown.size) {
           throw ctx.fail(
             'unknown_cve',
-            `${advisoryId} does not cover ${unknown.join(', ')}; its vulnerabilities section holds ${covered.size} CVE${covered.size === 1 ? '' : 's'}.`,
+            `${advisoryId} does not cover ${[...unknown].join(', ')}; its vulnerabilities section holds ${covered.size} CVE${covered.size === 1 ? '' : 's'}.`,
           );
         }
-        const wanted = new Set(cves);
-        selected.vulnerabilities = doc.vulnerabilities.filter((entry) => wanted.has(entry.cve));
+        selected.vulnerabilities = doc.vulnerabilities.filter((entry) => cves.has(entry.cve));
       }
-      return { found: true, kind: 'full' as const, ...selected };
+      if (selectingProducts) {
+        const { products, ids } = selectProducts(doc.products, productIds, input.productQuery);
+        if (!ids.size)
+          throw ctx.fail(
+            'no_matching_product',
+            `No selected ${limited ? 'stored ' : ''}product definition in ${advisoryId} matches productQuery.`,
+            recovery,
+          );
+        selected.products = products;
+        if (selected.vulnerabilities) {
+          return {
+            ...hit,
+            kind: 'full' as const,
+            ...selected,
+            vulnerabilities: scopeEvidence(selected.vulnerabilities, ids),
+            productScoped: true as const,
+            productScopeNotice:
+              'Only matching product IDs appear in status, scores, remediations, flags and threats. Rows without a matching ID are excluded. Missing references and unresolved groups leave applicability unknown. To see all evidence, omit productIds and productQuery and keep cves or request sections ["vulnerabilities"].',
+          };
+        }
+      }
+      return { ...hit, kind: 'full' as const, ...selected };
     }
 
     const result = outlineOnOverflow(doc as unknown as Record<string, unknown>, {
@@ -309,13 +358,13 @@ export const getAdvisoryTool = tool('cisa_get_advisory', {
       const { notice, ...outline } = result;
       const hint = cvesNarrowingHint(outline.sections, ADVISORY_OUTLINE_BUDGET);
       return {
-        found: true,
+        ...hit,
         ...outline,
         advisory: doc.advisory,
         outlineNotice: hint ? `${notice} ${hint}` : notice,
       };
     }
-    return { found: true, ...result };
+    return { ...hit, ...result };
   },
 
   format: (result) => {
@@ -336,6 +385,10 @@ export const getAdvisoryTool = tool('cisa_get_advisory', {
     lines.push(`**Advisory found:** ${result.found ? 'yes' : 'no'}`);
     if (result.kind) lines.push(`**Result kind:** ${result.kind}`, '');
     if (result.advisory) lines.push(...renderAdvisoryHeader(result.advisory));
+    if (result.siblingIds)
+      lines.push(`**Other indexed IDs with the same base:** ${result.siblingIds.join(', ')}`);
+    if (result.productScoped) lines.push('**productScoped: true**');
+    if (result.productScopeNotice) lines.push(result.productScopeNotice);
     if (result.summary) lines.push(...renderAdvisorySummary(result.summary));
     if (result.notes) lines.push(...renderAdvisoryNotes(result.notes));
     if (result.products) lines.push(...renderAdvisoryProducts(result.products));

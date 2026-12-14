@@ -17,6 +17,7 @@ import {
 import fc from 'fast-check';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ADVISORY_OUTLINE_BUDGET } from '@/mcp-server/schemas/advisory.js';
+import { scopeEvidence, selectProducts } from '@/mcp-server/tools/advisory-selection.js';
 import { getAdvisoryTool } from '@/mcp-server/tools/definitions/get-advisory.tool.js';
 import {
   getCsafMirror,
@@ -24,6 +25,7 @@ import {
   resetCsafMirror,
 } from '@/services/csaf-mirror/csaf-mirror-service.js';
 import { CSAF_ARCHIVE_URL } from '@/services/csaf-mirror/ingest.js';
+import { normalizeAdvisory } from '@/services/csaf-mirror/normalize.js';
 import {
   buildOversizedAdvisory,
   DOCUMENT_NOTES,
@@ -35,6 +37,7 @@ import {
 import { buildTarGzResponse } from '../../../fixtures/tar.js';
 import { emittedOutputSchema, strictClientValidator } from '../../../helpers/emitted-schema.js';
 import { contentText, firstText } from '../../../helpers/format-text.js';
+import { markdownHtml } from '../../../helpers/markdown-html.js';
 
 async function seedMirror(entries: Array<{ name: string; data: string }>) {
   const http = createFetchMock([
@@ -68,6 +71,58 @@ describe('cisa_get_advisory', () => {
     await expect(getAdvisoryTool.handler(input, ctx)).rejects.toMatchObject({
       data: { reason: 'mirror_not_ready' },
     });
+  });
+
+  it('keeps unfiltered evidence and omits selection and sibling data on an isolated hit', async () => {
+    await seedMirror([
+      {
+        name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-260-07.json',
+        data: JSON.stringify(FULL_ADVISORY),
+      },
+    ]);
+    const result = await runToolContract(getAdvisoryTool, {
+      advisoryId: 'ICSA-26-260-07',
+      sections: ['products', 'vulnerabilities'],
+      productIds: [],
+    });
+    expect(result.structuredContent).not.toHaveProperty('siblingIds');
+    expect(result.structuredContent).not.toHaveProperty('productScoped');
+    expect(result.structuredContent).not.toHaveProperty('productScopeNotice');
+    const output = getAdvisoryTool.output.parse(result.structuredContent);
+    expect(output.vulnerabilities?.[0]).not.toHaveProperty('publishedScoreCount');
+    expect(output.vulnerabilities?.[0]).toMatchObject({
+      productStatus: { fixed: ['CSAFPID-0002'], known_affected: ['CSAFPID-0001'] },
+      scores: [{ productIds: ['CSAFPID-0001'] }],
+    });
+    expect(contentText(result)).toContain('Upgrade to firmware 2.4.1 or later.');
+  });
+
+  it('lists other normalized IDs in order for full, selected and outline hits', async () => {
+    const base = 'ICSA-16-231-01';
+    const ids = [base, `${base}-0`, `${base}A`, `${base}B`];
+    await seedMirror(
+      ids.toReversed().map((id) => ({
+        name: `CSAF-develop/csaf_files/OT/white/2016/${id.toLowerCase()}.json`,
+        data: JSON.stringify(
+          id === base
+            ? buildOversizedAdvisory(id)
+            : sparseAdvisoryAs(id, '2016-08-18T00:00:00.000000Z'),
+        ),
+      })),
+    );
+    for (const id of ids) {
+      const result = await runToolContract(getAdvisoryTool, {
+        advisoryId: ` ${id.toLowerCase()}.json `,
+        ...(id.endsWith('A') ? { sections: ['advisory' as const] } : {}),
+      });
+      const siblingIds = ids.filter((other) => other !== id);
+      expect(result.structuredContent).toMatchObject({
+        advisory: { advisoryId: id, attribution: expect.any(String) },
+        kind: id === base ? 'outline' : 'full',
+        siblingIds,
+      });
+      expect(contentText(result)).toContain(siblingIds.join(', '));
+    }
   });
 
   it('preserves the CVE-specific reference and exact FIRST vector on both surfaces', async () => {
@@ -239,7 +294,7 @@ describe('cisa_get_advisory', () => {
       'No <component> or *execution*.',
     );
     expect(contentText(result)).toContain('groups: second, missing, first');
-    expect(contentText(result)).toContain('No &lt;component&gt; or \\*execution\\*.');
+    expect(markdownHtml(contentText(result))).toContain('No &lt;component&gt; or *execution*.');
     const missing = await runToolContract(getAdvisoryTool, {
       advisoryId: 'ICSA-26-260-07',
       productIds: ['A'],
@@ -291,12 +346,302 @@ describe('cisa_get_advisory', () => {
     });
     expect(JSON.parse(rows![0]!.identificationHelper!)).toEqual({ model_numbers: ['<MODEL>', 12] });
     expect(output.products).toMatchObject({ productCount: 2, shownProducts: 1, selected: true });
-    const text = contentText(result);
+    const text = markdownHtml(contentText(result));
     expect(text).toContain('Component on Host &lt;literal&gt;');
-    expect(text).toContain('installed\\_on');
+    expect(text).toContain('installed_on');
     expect(text).toContain('component → dangling');
     expect(text).toContain('&lt;MODEL&gt;');
-    expect(text).not.toContain('**Component**');
+    expect(text).not.toContain('<strong>Component</strong>');
+    const queried = await runToolContract(getAdvisoryTool, {
+      advisoryId: 'ICSA-26-260-07',
+      productQuery: '<mOdEl>',
+    });
+    expect(queried).toEqual(result);
+  });
+
+  it('limits coverage claims to stored definitions on an older capped row', async () => {
+    const advisoryId = 'ICSA-26-260-07';
+    const doc = normalizeAdvisory(FULL_ADVISORY, '2026/icsa-26-260-07.json')!;
+    const versions = doc.products.vendors[0]!.products[0]!.versions;
+    versions[1]!.name = 'Additional model';
+    const mirror = getCsafMirror();
+    vi.spyOn(mirror, 'availability').mockResolvedValue({ status: 'ready' });
+    vi.spyOn(mirror, 'getAdvisorySiblingIds').mockResolvedValue([]);
+    vi.spyOn(mirror, 'getAdvisory').mockImplementation(async () => structuredClone(doc));
+    const productIds = ['CSAFPID-0002'];
+    const productQuery = 'Additional model';
+    const complete = await runToolContract(getAdvisoryTool, {
+      advisoryId,
+      productIds,
+      productQuery,
+    });
+    expect(complete.structuredContent).toMatchObject({ products: { shownProducts: 1 } });
+    expect(complete.structuredContent).not.toHaveProperty('guidance');
+    expect(contentText(complete)).not.toContain('re-ingest');
+
+    versions.pop();
+    doc.products.truncated = true;
+    doc.products.shownProducts = 1;
+    const hit = await runToolContract(getAdvisoryTool, {
+      advisoryId,
+      productQuery: 'Widget',
+      productIds: ['CSAFPID-0001'],
+      cves: ['CVE-2026-12345'],
+    });
+    expect(hit.structuredContent).toMatchObject({
+      products: { selected: true, truncated: true, shownProducts: 1, productCount: 2 },
+      productScoped: true,
+      guidance: expect.stringContaining('re-ingest'),
+    });
+    expect(contentText(hit)).toContain('stored definitions');
+    expect(contentText(hit)).not.toContain('next start');
+    for (const [selectors, reason] of [
+      [{ productQuery }, 'no_matching_product'],
+      [{ productIds, productQuery }, 'unknown_product_id'],
+    ] as const) {
+      const miss = await runToolContract(getAdvisoryTool, { advisoryId, ...selectors });
+      expect(miss.structuredContent).toMatchObject({
+        error: {
+          message: expect.stringContaining('stored'),
+          data: { reason, recovery: { hint: expect.stringContaining('re-ingest') } },
+        },
+      });
+      expect(contentText(miss)).toContain('stored definitions');
+      expect(contentText(miss)).toContain('re-ingest');
+      expect(contentText(miss)).not.toContain('all defined products');
+    }
+  });
+
+  it('distinguishes branch and full names and preserves absent fields in older records', () => {
+    const doc = normalizeAdvisory(FULL_ADVISORY, '2026/icsa-26-260-07.json')!;
+    const product = doc.products.vendors[0]!.products[0]!;
+    product.name = 'Branch name';
+    product.versions[0]!.name = 'Unique model';
+    expect(selectProducts(doc.products, undefined, 'branch').products.shownProducts).toBe(2);
+    expect(selectProducts(doc.products, undefined, 'unique').products.shownProducts).toBe(1);
+    const {
+      flags: _flags,
+      threats: _threats,
+      references: _refs,
+      ...legacy
+    } = doc.vulnerabilities[0]!;
+    const [row] = scopeEvidence([legacy], new Set(['CSAFPID-0001']));
+    expect(row).not.toHaveProperty('flags');
+    expect(row).not.toHaveProperty('threats');
+    expect(row).not.toHaveProperty('references');
+  });
+
+  it('matches literal product names, full names and nested helper strings without matching JSON syntax', async () => {
+    const advisoryId = 'ICSA-26-260-07';
+    const raw = {
+      ...FULL_ADVISORY,
+      product_tree: {
+        ...FULL_ADVISORY.product_tree,
+        full_product_names: [
+          {
+            product_id: 'lit',
+            name: 'Other Controller',
+            product_identification_helper: {
+              cpe: 'cpe:2.3:a:other',
+              hashes: [
+                {
+                  filename: 'image.bin',
+                  file_hashes: [{ algorithm: 'SHA-256', value: 'ff[*]aa' }],
+                },
+              ],
+              x_generic_uris: [{ namespace: 'example.org', uri: 'urn:widget:5' }],
+              skus: ['AB-22', 42, false, null],
+            },
+          },
+        ],
+      },
+    };
+    await seedMirror([
+      {
+        name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-260-07.json',
+        data: JSON.stringify(raw),
+      },
+    ]);
+    for (const productQuery of [
+      '  [*] ',
+      'sha-256',
+      'IMAGE.BIN',
+      'Ab-22',
+      'example.org',
+      'urn:widget',
+      'cpe:',
+      'other controller',
+    ]) {
+      const result = await runToolContract(getAdvisoryTool, {
+        advisoryId,
+        productQuery,
+        productIds: [],
+      });
+      expect(result.structuredContent).toMatchObject({
+        products: {
+          selected: true,
+          vendorCount: 2,
+          productCount: 3,
+          shownProducts: 1,
+          vendors: [{ products: [{ versions: [{ productId: 'lit' }] }] }],
+        },
+      });
+      expect(result.structuredContent).not.toHaveProperty('productScoped');
+      expect(result.structuredContent).not.toHaveProperty('vulnerabilities');
+      expect(contentText(result)).toContain('**Vendors:** 2 · **Products:** 3 · **Shown:** 1');
+      expect(contentText(result)).toContain('**Selected:**');
+      expect(contentText(result)).not.toContain('CSAFPID-0001');
+    }
+    const all = await runToolContract(getAdvisoryTool, { advisoryId, productQuery: 'co' });
+    const { products } = getAdvisoryTool.output.parse(all.structuredContent);
+    expect(
+      products?.vendors.flatMap((v) =>
+        v.products.flatMap((p) => p.versions.map((d) => d.productId)),
+      ),
+    ).toEqual(['CSAFPID-0001', 'CSAFPID-0002', 'lit']);
+    const noIntersection = await runToolContract(getAdvisoryTool, {
+      advisoryId,
+      productQuery: 'AB-22',
+      productIds: ['CSAFPID-0001'],
+    });
+    expect(noIntersection.structuredContent).toMatchObject({
+      error: { data: { reason: 'no_matching_product' } },
+    });
+    expect(contentText(noIntersection)).toContain('remove productIds');
+    const queryOnly = await runToolContract(getAdvisoryTool, {
+      advisoryId,
+      productQuery: 'AB-22',
+      cves: ['CVE-2026-12345'],
+    });
+    expect(queryOnly.structuredContent).toMatchObject({
+      productScoped: true,
+      vulnerabilities: [{ cve: 'CVE-2026-12345', scores: [], remediations: [] }],
+    });
+    expect(contentText(queryOnly)).toContain('none matching');
+    for (const productQuery of [
+      'file_hashes',
+      '42',
+      'false',
+      'null',
+      '":',
+      '.*',
+      'Acme Industries',
+    ]) {
+      const result = await runToolContract(getAdvisoryTool, { advisoryId, productQuery });
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'no_matching_product',
+            recovery: { hint: expect.stringContaining('Broaden productQuery') },
+          },
+        },
+      });
+      expect(contentText(result)).toContain('Broaden productQuery');
+    }
+  });
+
+  it('projects grouped and direct evidence, preserving order and metadata even on empty matches', async () => {
+    const advisoryId = 'ICSA-26-260-07';
+    const cve = 'CVE-2026-12345';
+    const second = 'CVE-2026-12346';
+    const raw = {
+      ...GROUPED_ADVISORY,
+      product_tree: {
+        ...GROUPED_ADVISORY.product_tree,
+        full_product_names: ['A', 'B', 'C'].map((product_id) => ({
+          product_id,
+          name: `Bus ${product_id}`,
+        })),
+      },
+      vulnerabilities: [
+        {
+          ...GROUPED_ADVISORY.vulnerabilities[0],
+          product_status: {
+            known_affected: ['B', 'A', 'C', 'A'],
+            fixed: ['B'],
+            known_not_affected: ['C', 'B'],
+            recommended: ['A', 'B'],
+          },
+          scores: [
+            { ...FULL_ADVISORY.vulnerabilities[0]!.scores[0], products: ['C', 'B', 'C', 'A'] },
+          ],
+          remediations: [
+            ...GROUPED_ADVISORY.vulnerabilities[0]!.remediations,
+            { category: 'mitigation', details: 'Missing reference' },
+            { category: 'vendor_fix', details: 'Direct fix', product_ids: ['C', 'B', 'C'] },
+          ],
+          flags: [
+            ...GROUPED_ADVISORY.vulnerabilities[0]!.flags,
+            { label: 'unresolved', group_ids: ['A'] },
+          ],
+          threats: [
+            ...GROUPED_ADVISORY.vulnerabilities[0]!.threats,
+            { category: 'impact', details: 'No scope' },
+          ],
+        },
+        {
+          cve: second,
+          title: 'Other entry',
+          notes: [{ category: 'general', text: 'Keep this note' }],
+          references: [{ category: 'external', url: 'https://example.org/kept' }],
+          product_status: { known_affected: ['B'] },
+          remediations: [{ category: 'mitigation', details: 'Other only', product_ids: ['B'] }],
+        },
+      ],
+    };
+    await seedMirror([
+      {
+        name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-260-07.json',
+        data: JSON.stringify(raw),
+      },
+    ]);
+    const result = await runToolContract(getAdvisoryTool, {
+      advisoryId,
+      productIds: ['CSAFPID-0001', 'C', 'A'],
+      productQuery: 'Bus',
+      cves: [second, cve],
+    });
+    const output = getAdvisoryTool.output.parse(result.structuredContent);
+    expect(output.products?.shownProducts).toBe(2);
+    expect(output.vulnerabilities).toMatchObject([
+      {
+        cve,
+        productStatus: {
+          known_affected: ['A', 'C', 'A'],
+          fixed: [],
+          known_not_affected: ['C'],
+          recommended: ['A'],
+        },
+        publishedScoreCount: 1,
+        scores: [{ productIds: ['C', 'C', 'A'] }],
+        remediations: [
+          { productIds: ['A', 'C'], groupIds: ['second', 'missing', 'first'] },
+          { details: 'Direct fix', productIds: ['C', 'C'] },
+        ],
+        flags: [{ productIds: ['A', 'C'], groupIds: ['second', 'missing', 'first'] }],
+        threats: [{ productIds: ['A', 'C'], groupIds: ['second', 'first'] }],
+      },
+      {
+        cve: second,
+        title: 'Other entry',
+        publishedScoreCount: 0,
+        scores: [],
+        remediations: [],
+        productStatus: { known_affected: [] },
+        notes: [{ text: 'Keep this note' }],
+        references: [{ url: 'https://example.org/kept' }],
+      },
+    ]);
+    expect(output.productScopeNotice).toContain('applicability unknown');
+    expect(output.productScopeNotice).toContain('omit productIds and productQuery');
+    const text = contentText(result);
+    expect(text).toContain(output.productScopeNotice);
+    expect(text).toContain('A, C (groups: second, missing, first)');
+    expect(text).toContain('Direct fix → C, C');
+    expect(text).toContain('none published');
+    expect(text).toContain('Keep this note');
+    for (const omitted of ['Missing reference →', 'Other only', 'No scope', 'Flag (unresolved)'])
+      expect(text).not.toContain(omitted);
   });
 
   describe('once seeded with a normal advisory', () => {
@@ -308,6 +653,85 @@ describe('cisa_get_advisory', () => {
         },
       ]);
     }, 30000);
+
+    it('intersects productQuery with exact IDs and filters vulnerability evidence', async () => {
+      const result = await runToolContract(getAdvisoryTool, {
+        advisoryId: 'ICSA-26-260-07',
+        sections: [],
+        productQuery: '  wiDGET  ',
+        productIds: ['CSAFPID-0002'],
+        cves: ['CVE-2026-12345'],
+      });
+      expect(result.structuredContent).toMatchObject({
+        productScoped: true,
+        products: { selected: true, shownProducts: 1, productCount: 2, vendorCount: 1 },
+        vulnerabilities: [
+          {
+            cve: 'CVE-2026-12345',
+            productStatus: { fixed: ['CSAFPID-0002'], known_affected: [] },
+            scores: [],
+            publishedScoreCount: 1,
+            remediations: [],
+          },
+        ],
+      });
+      expect(contentText(result)).not.toContain('CSAFPID-0001');
+      expect(contentText(result)).toContain('none matching');
+      expect(contentText(result)).toContain('productScoped: true');
+    });
+
+    it('restricts exact product evidence even without productQuery or cves', async () => {
+      const result = await runToolContract(getAdvisoryTool, {
+        advisoryId: 'ICSA-26-260-07',
+        sections: ['products', 'vulnerabilities'],
+        productIds: ['CSAFPID-0002'],
+      });
+      expect(result.structuredContent).toMatchObject({
+        productScoped: true,
+        vulnerabilities: [{ scores: [], remediations: [] }],
+      });
+      expect(contentText(result)).not.toContain('Upgrade to firmware');
+    });
+
+    it.each([' ', ' a ', ''])('rejects productQuery %j after trimming', (productQuery) => {
+      expect(
+        getAdvisoryTool.input.safeParse({ advisoryId: 'ICSA-26-260-07', productQuery }).success,
+      ).toBe(false);
+    });
+
+    it.each([
+      [
+        { productQuery: 'widget', sections: ['summary' as const] },
+        'product_query_needs_products_section',
+        'Add "products"',
+      ],
+      [
+        { productQuery: 'widget', sections: ['products' as const], cves: ['CVE-2026-12345'] },
+        'cves_need_vulnerabilities_section',
+        'Add "vulnerabilities"',
+      ],
+      [{ productQuery: 'widget', cves: ['CVE-2026-99999'] }, 'unknown_cve', 'without cves'],
+      [
+        { productQuery: 'missing', productIds: ['CSAFPID-0001', 'csafpid-0001'] },
+        'unknown_product_id',
+        'csafpid-0001',
+      ],
+      [
+        { productQuery: 'missing', productIds: ['CSAFPID-0001'] },
+        'no_matching_product',
+        'Broaden productQuery',
+      ],
+    ])('reports product query recovery for %s', async (selectors, reason, text) => {
+      const result = await runToolContract(getAdvisoryTool, {
+        advisoryId: 'ICSA-26-260-07',
+        ...selectors,
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason, recovery: { hint: expect.any(String) } } },
+      });
+      expect(contentText(result)).toContain(text);
+    });
 
     it('characterizes empty CVE and section selectors as omitted', async () => {
       const control = await runToolContract(getAdvisoryTool, { advisoryId: 'ICSA-26-260-07' });
