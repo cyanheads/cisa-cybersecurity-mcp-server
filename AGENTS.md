@@ -2,7 +2,7 @@
 
 **Server:** cisa-cybersecurity-mcp-server
 **Version:** 0.6.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` 2.5.0 (resolved)
 **Zod:** ^4.6.7
@@ -24,10 +24,10 @@ Four keyless CISA datasets, all read-only, served over seven tools, two dataset 
 | `cisa_search_kev` | `kev-catalog`. Filters AND together against the whole snapshot, never a page. |
 | `cisa_get_ssvc` | `vulnrichment` + `kev-catalog`. Computes the BOD 26-04 timeline from three published decision points plus the caller's `assetExposure`. |
 | `cisa_search_ics_advisories` | `csaf-mirror` + `kev-catalog`. FTS5 plus indexed filters over the local index; KEV membership joins the in-memory snapshot and is awaited only under `inKev` — otherwise best-effort, so a KEV outage never fails an advisory search. |
-| `cisa_get_advisory` | `csaf-mirror`. `outlineOnOverflow` at `ADVISORY_OUTLINE_BUDGET` (24 KB), `selectSections` on the re-call, `cves` narrowing vulnerabilities, and exact case-sensitive `productIds` narrowing products. Nonempty selectors imply their targets; explicit sections must include them. |
-| `cisa_get_alerts` | `cisa-feeds`. Up to 30 items per call from the available feed window. Full detail expands capped descriptions without an advisory ID. |
+| `cisa_get_advisory` | `csaf-mirror`. `outlineOnOverflow` at `ADVISORY_OUTLINE_BUDGET` (24,000 UTF-16 code units), `selectSections` on the re-call. `cves` selects entries. Case-sensitive `productIds` and literal, case-insensitive `productQuery` intersect and scope product evidence when vulnerabilities are included. Nonempty selectors imply their target sections. Explicit lists must include them. |
+| `cisa_get_alerts` | `cisa-feeds`. Up to 30 items per call. Extract CVE citations once from the title and complete stripped description before capping it. Full detail expands capped descriptions without an advisory ID. |
 | `cisa://kev/{cveId}` | `kev-catalog`. A full membership record with `kevFreshness`. Resource errors distinguish an absent entry from an unavailable catalog. |
-| `cisa://advisory/{advisoryId}` | `csaf-mirror`. The same overflow treatment as the tool's no-`sections` call. |
+| `cisa://advisory/{advisoryId}` | `csaf-mirror`. Shares the tool's outline threshold. Both return `siblingIds` on hits with other indexed revisions and always keep the requested document. |
 | `cisa-cybersecurity-guide` skill resource | Root `skills/cisa-cybersecurity-guide/SKILL.md`, exposed through `createApp({ skills: 'skills' })`. Vulnerability triage, advisory applicability, and evidence coverage workflows. |
 
 No prompts: every workflow here is a direct lookup or a filtered search the tool schema already describes.
@@ -61,7 +61,7 @@ No prompts: every workflow here is a direct lookup or a filtered search the tool
 - When a projection changes, backfill unchanged advisories too. Schema migration 4 can build its FTS column from the stored normalized document. If the required data exists only upstream, raise `INGEST_CONTENT_VERSION` in `src/services/csaf-mirror/ingest.ts` to request an archive re-ingest. Incremental refresh visits only revised documents. A new auxiliary table needs a migration and a raised store-spec `version`.
 - Report the computed BOD 26-04 timeline and CISA's assigned KEV due date separately. Assess agreement only when the KEV entry cites BOD 26-04, exposure is stated, and both values can be compared.
 - Preserve definitions from branches, `full_product_names`, and relationships; never synthesize dangling IDs. Relationship references are flat fields and `identificationHelper` is lossless JSON text. Product selection retains whole-document totals and marks `selected` independently of legacy `truncated`.
-- Advisory Markdown escapes upstream text at rendering only; stored and structured strings stay verbatim. Verify literal placeholders through a Markdown parser and retain usable URL destinations.
+- Escape upstream text and caller filters only when rendering Markdown. Keep stored and structured values verbatim, including notices. Verify literal text and usable web destinations through a Markdown parser.
 - No DHS seal, CISA logo, or implied endorsement on any surface. Advisory responses always carry `url`, `csafUrl`, and `attribution` — the CSAF repository declares no license and many advisories republish vendor text.
 
 **Mirror scripts** — `scripts/csaf-mirror-{init,refresh,verify}.ts`, sharing `scripts/_mirror-context.ts`. They ship in `package.json` `files[]` and in the Docker image, for `docker exec`, CI, and operators who drive seeding or refreshes themselves (`CISA_CSAF_MIRROR_AUTO_INIT=false`, `CISA_CSAF_REFRESH_CRON=off`). They resolve the server's index path and take its sync lease, so a run that finds a server syncing skips.

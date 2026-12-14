@@ -1,6 +1,6 @@
 # cisa-cybersecurity-mcp-server - Directory Structure
 
-Generated on: 2026-12-10 14:18:13
+Generated on: 2026-12-14 22:47:09
 
 ```text
 cisa-cybersecurity-mcp-server/
@@ -159,17 +159,20 @@ cisa-cybersecurity-mcp-server/
 │   │   ├── schemas/
 │   │   │   ├── advisory.ts
 │   │   │   ├── kev-freshness.ts
-│   │   │   └── kev-record.ts
+│   │   │   ├── kev-record.ts
+│   │   │   ├── render-enrichment.ts
+│   │   │   └── render-url.ts
 │   │   ├── tools/
-│   │   │   └── definitions/
-│   │   │       ├── check-cve-status.tool.ts
-│   │   │       ├── get-advisory.tool.ts
-│   │   │       ├── get-alerts.tool.ts
-│   │   │       ├── get-ssvc.tool.ts
-│   │   │       ├── index.ts
-│   │   │       ├── list-reference.tool.ts
-│   │   │       ├── search-ics-advisories.tool.ts
-│   │   │       └── search-kev.tool.ts
+│   │   │   ├── definitions/
+│   │   │   │   ├── check-cve-status.tool.ts
+│   │   │   │   ├── get-advisory.tool.ts
+│   │   │   │   ├── get-alerts.tool.ts
+│   │   │   │   ├── get-ssvc.tool.ts
+│   │   │   │   ├── index.ts
+│   │   │   │   ├── list-reference.tool.ts
+│   │   │   │   ├── search-ics-advisories.tool.ts
+│   │   │   │   └── search-kev.tool.ts
+│   │   │   └── advisory-selection.ts
 │   │   ├── read-limits.ts
 │   │   └── search-cursor.ts
 │   ├── reference/
@@ -219,7 +222,8 @@ cisa-cybersecurity-mcp-server/
 │   │   ├── catalog-counts.ts
 │   │   ├── emitted-schema.ts
 │   │   ├── format-text.ts
-│   │   └── linear-time.ts
+│   │   ├── linear-time.ts
+│   │   └── markdown-html.ts
 │   ├── integration/
 │   │   ├── csaf-mirror-lease.test.ts
 │   │   └── csaf-mirror.test.ts
@@ -289,6 +293,7 @@ cisa-cybersecurity-mcp-server/
 ├── tsconfig.build.json
 ├── tsconfig.json
 ├── tsconfig.mirror.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

@@ -17,15 +17,15 @@ Upstream shapes in this document were verified against the live sources on 2026-
 | `cisa_search_kev` | Search the KEV catalog by vendor, product, CWE, date added, due date, overdue status, ransomware use, forensic-triage tier, or directive. | filters, `detail`, `sortBy`, `limit`, `cursor` | `readOnlyHint` |
 | `cisa_get_ssvc` | Fetch the SSVC decision points CISA publishes per CVE — Exploitation, Automatable, Technical Impact — and compute the BOD 26-04 remediation timeline they imply for a stated asset exposure. | `cveIds[]`, `assetExposure` | `readOnlyHint` |
 | `cisa_search_ics_advisories` | Search ICS advisories by vendor, product, CVE list, CWE, KEV membership, CVSS range, severity, sector, series, dates, or full text including vulnerability notes. | `q`, filters, `sortBy`, `limit`, `cursor` | `readOnlyHint` |
-| `cisa_get_advisory` | Read one ICS advisory: product definitions, per-CVE CVSS and CWE, scoped remediations, flags, threats, sectors, and revision history — or selected sections and identifiers. | `advisoryId`, `sections[]`, `cves[]`, `productIds[]` | `readOnlyHint` |
-| `cisa_get_alerts` | List recent CISA publications within the available feed window, with optional full descriptions for items without an advisory ID. | `feed`, `detail`, `limit`, `cursor`, `since` | `readOnlyHint` |
+| `cisa_get_advisory` | Read one ICS advisory, select product definitions by ID or model, and scope vulnerability evidence to those definitions. | `advisoryId`, `sections[]`, `cves[]`, `productIds[]`, `productQuery` | `readOnlyHint` |
+| `cisa_get_alerts` | List recent CISA publications and the CVEs they cite. Full descriptions are available for items without an advisory ID. | `feed`, `detail`, `limit`, `cursor`, `since` | `readOnlyHint` |
 
 ### Resources
 
 | URI Template | Name / Title | Description | Pagination |
 |:-------------|:-------------|:------------|:-----------|
 | `cisa://kev/{cveId}` | `kev-entry` / "KEV catalog entry" | One KEV record and its snapshot freshness. `list()` returns the 30 most recently added entries. | `list()` capped at 30, no cursor |
-| `cisa://advisory/{advisoryId}` | `ics-advisory` / "ICS advisory (CSAF)" | One flattened ICS advisory, same shape as `cisa_get_advisory`'s full arm. `list()` returns the 30 most recently revised advisories. | `list()` capped at 30, no cursor |
+| `cisa://advisory/{advisoryId}` | `ics-advisory` / "ICS advisory (CSAF)" | One flattened ICS advisory, using the same full or outline response as an unfiltered `cisa_get_advisory` hit. `list()` returns the 30 most recently revised advisories. | `list()` capped at 30, no cursor |
 
 Both dataset resources are fully covered by tools. `createApp({ skills: 'skills' })` additionally exposes `skills/cisa-cybersecurity-guide/SKILL.md` as a framework skill resource for vulnerability triage and advisory applicability workflows.
 
@@ -550,20 +550,23 @@ Measured at the 2026-09-24 checkpoint (3,937 advisories), the count query adds t
 
 **Description**
 
-> Read one CISA industrial control system advisory: product definitions and relationship component references; per-CVE CVSS score, vector, and CWE; vendor remediations, flags, and threats; sectors; and revision history. Large advisories return a section outline with byte sizes and vulnerability CVE IDs. Re-call with sections, cves for named vulnerabilities, or productIds for exact product definitions referenced by vulnerability status, scores, remediations, flags, or threats. Product IDs are case-sensitive; relationship selection does not expand components. Every response carries source URLs and attribution. Find advisory IDs with cisa_search_ics_advisories.
+> Read one CISA industrial control system advisory with product definitions, relationship references, per-CVE CVSS scores, vectors and CWE, vendor remediations, flags, threats, document notes, sectors and revision history. Large advisories return a section outline with estimated byte sizes and CVE IDs. Re-call with sections or cves for named vulnerabilities. Select definitions with a literal productQuery or exact case-sensitive productIds from product status, scores, remediations, flags or threats. When returning vulnerabilities, either selector narrows that evidence to matching products. Relationships do not expand components. Every hit includes source URLs, attribution and any indexed sibling IDs. Find advisory IDs with cisa_search_ics_advisories.
 
 | Param | Type | Notes |
 |:---|:---|:---|
 | `advisoryId` | `AdvisoryIdInputSchema` — `z.string().overwrite(normalizeAdvisoryId).regex(/^ICS(A\|MA)-\d{2}-\d{3}-\d{2}(?:[A-Z]\|-\d+)?$/)` | **The suffix arm covers both real forms.** 120 advisories carry a letter suffix (`A`–`F` observed) and one carries a numeric suffix (`ICSA-16-231-01-0`). `normalizeAdvisoryId` trims, strips a trailing `.json`, and uppercases before the flag-free canonical pattern is checked, so every spelling the lowercase filename or a stray extension produces still resolves (Decision 11). |
-| `sections` | `z.array(z.enum(['advisory','summary','notes','products','vulnerabilities','revisionHistory','references','acknowledgments'])).optional()` | Omit for the whole document, or the outline when it overflows. |
+| `sections` | `z.array(z.enum(['advisory','summary','notes','products','vulnerabilities','revisionHistory','references','acknowledgments'])).optional()` | Without selectors, an omitted or empty list requests the whole document or its outline. With selectors it requests their target sections. |
 | `cves` | `z.array(CveIdInputSchema).optional()` | Narrows `vulnerabilities` to the entries carrying these CVEs, in document order (Decision 23). Alone it selects `vulnerabilities`; with `sections`, the list must include it or the handler throws `cves_need_vulnerabilities_section`. An ID the advisory does not cover throws `unknown_cve` naming it. Case and whitespace normalize as in `cisa_check_cve_status`; duplicates collapse; an empty array behaves as omitted, like an empty `sections`. |
+| `productIds` | `z.array(z.string().trim().min(1)).optional()` | Exact, case-sensitive IDs. Validate every ID before intersecting with the query. Duplicate inputs collapse and an empty list has no effect. |
+| `productQuery` | `z.string().trim().min(2).optional()` | Literal case-insensitive substring of a product name, a full definition name or a string value at any depth in parsed `identificationHelper`. Keys and JSON syntax do not participate. |
 
-**Output** — one flat `z.object` per the outline-on-overflow contract, with presence-based arms:
+Either product selector implies `products`. Adding `cves` also selects `vulnerabilities`. Explicit nonempty `sections` must include every implied section. Results follow document order and omit empty vendor and product groups. Selecting a relationship preserves its component references without expanding them.
 
-`productIds` is an optional list of exact case-sensitive IDs. Whitespace trims, duplicates collapse, and results retain document order. Alone it implies products; combined with nonempty `cves` and omitted/empty sections implies both targets. Explicit sections must include products (`product_ids_need_products_section`); unknown definitions produce `unknown_product_id`, naming only unknown IDs. Both are handler-thrown validation errors with recovery pointing to the target section and published vulnerability references. Empty selectors behave as omitted; relationship components are never expanded automatically.
+**Output** — one flat `z.object` with presence-based arms.
 
 ```
 found, kind?          'full' | 'outline'
+siblingIds?      # other indexed IDs with the same base, on hits only
 advisory?     { advisoryId, title, series, status, csafVersion,
                 published, revised, revision, publisherCategory,
                 publisherName, url, csafUrl, attribution }
@@ -578,7 +581,9 @@ products?     { vendorCount, productCount,
                 selected?, truncated?, shownProducts } # whole-document totals;
                                               # truncated only on a copy an older,
                                               # capped build stored
+productScoped?, productScopeNotice?   # product selection with vulnerabilities
 vulnerabilities? [ { cve, cweId?, cweName?, title?, cvssV4Vector?,
+                     publishedScoreCount?,
                      references?[]: { category, summary?, url },
                      scores[]: { version, baseScore, baseSeverity,
                                  severityDerived, vectorString, productIds[] },
@@ -599,7 +604,7 @@ sections?        # outline arm: [ { name, bytes, cves?[] } ] — cves on the
 outlineNotice?   # outline arm. Named outlineNotice, not notice — a bare `notice`
                  # key would read as agent-facing enrichment rather than the
                  # outline arm's own payload
-guidance?        # present when found is false
+guidance?        # miss or product selection from a legacy capped copy
 indexCheckpoint?, indexLastSyncedAt?   # present when found is false (Decision 32)
 ```
 
@@ -607,9 +612,9 @@ indexCheckpoint?, indexLastSyncedAt?   # present when found is false (Decision 3
 
 The outline threshold and its `sections[].bytes` estimates both measure `JSON.stringify(value).length`, in UTF-16 code units. Network payload sizes depend on UTF-8 encoding and MCP framing.
 
-Upstream strings are escaped in Markdown only, retaining visible literal placeholders and metacharacters. Stored and structured strings remain intact; URL fields render as syntax-safe autolinks. `identificationHelper` is lossless JSON text of the original upstream object, retaining its keys and types within the supported output depth.
+Escape upstream text and caller input when rendering Markdown. Preserve literal placeholders and metacharacters in visible text, and use links for web destinations. Stored values and structured output retain the original strings. `identificationHelper` is lossless JSON text of the upstream object, preserving keys and types within the supported output depth.
 
-Product selection prunes empty groups, keeps whole-document `productCount`/`vendorCount`, and sets `shownProducts` to the returned definition count. `selected: true` discloses selection separately from legacy truncation; every definition remains stored and searchable. Definitions in top-level `full_product_names` and `relationships[].full_product_name` join branch definitions once per ID, under an unspecified vendor when upstream supplies no vendor path. Relationship rows preserve exact full names, category, and both component references without inventing dangling definitions.
+Product selection prunes empty groups, keeps whole-document `productCount`/`vendorCount`, and sets `shownProducts` to the returned definition count. `selected: true` discloses selection separately from legacy truncation; current indexes store every definition. When an older copy is capped, selection covers only the stored definitions. Hits disclose this in `guidance` and misses in error recovery. Request `sections: ["advisory"]` without selectors for the source link. Definitions in top-level `full_product_names` and `relationships[].full_product_name` join branch definitions once per ID, under an unspecified vendor when upstream supplies no vendor path. Relationship rows preserve exact full names, category, and both component references without inventing dangling definitions.
 
 Remediations, flags, and threats retain `groupIds` verbatim, including unresolved references. With group references, `productIds` is the deduplicated union of direct IDs followed by members of matching `product_tree.product_groups` in document order. Direct-only arrays retain their original order and duplicates. No missing group or product definition is invented, and empty applicability does not mean universal applicability. Flags and threats are optional on stored rows awaiting re-ingest; current ingest writes arrays, including empty arrays. Ingest-content version 3 reprocesses unchanged advisories through the established background re-ingest so these fields and grouped applicability reach existing indexes.
 
@@ -617,11 +622,13 @@ Vulnerability references preserve their upstream order and URLs. `cvssV4Vector` 
 
 Ingest content version 5 also stores document-level `notes` in source order, including untitled notes and repeated titles. The tool and resource expose this section separately from per-CVE notes and remediations. Older rows can omit it until archive re-ingest.
 
-**Outline behavior.** `outlineOnOverflow(doc, { budget: 24_000 })` on the disclosure path; `selectSections(doc, input.sections, { alwaysKeep: ['advisory'] })` on the selection path. Both tool and resource outline arms also retain the complete `advisory` header, including identity, source URLs, and attribution. Historically, 783 of 3,926 advisories exceeded 24 KB and 102 exceeded 100 KB, with the largest at 1.38 MB (544 vulnerability entries, 585 products). The re-call is stateless: the handler re-reads the row and projects it. The tool and resource share `extractAdvisorySections` in `src/mcp-server/schemas/advisory.ts`, so both outline arms size and list sections identically.
+**Outline behavior.** `outlineOnOverflow(doc, { budget: 24_000 })` on the disclosure path; `selectSections(doc, input.sections, { alwaysKeep: ['advisory'] })` on the selection path. The `bytes` field estimates size using the length of the serialized JSON in UTF-16 code units. Both tool and resource outline arms also retain the complete `advisory` header, including identity, source URLs, and attribution. Historically, 783 of 3,926 advisories exceeded 24 KB and 102 exceeded 100 KB, with the largest at 1.38 MB (544 vulnerability entries, 585 products). The re-call is stateless: the handler re-reads the row and projects it. The tool and resource share `extractAdvisorySections` in `src/mcp-server/schemas/advisory.ts`, so both outline arms size and list sections identically.
 
 **`cves` narrowing.** `vulnerabilities` is one section, and 182 advisories carry one over the 24 KB budget, 29 over 100 KB — the largest (`ICSA-26-209-04`, 352 CVEs) is 905,159 bytes. The outline's vulnerabilities entry therefore lists the section's CVE IDs, and when that section alone overflows the budget, the outline notice points at `cves`. The listing is what the outline costs: measured on the built server, `ICSA-23-348-10` (544 CVEs) grows from 612 to 9,869 bytes of `structuredContent` and 617 to 9,369 bytes of `content[]`; `ICSA-26-209-04` from 606 to 6,738 and 611 to 6,430 — still well inside the budget the outline exists to respect. A re-call naming one of `ICSA-26-209-04`'s CVEs returns 3,628 bytes instead of 905,159.
 
-The `products` arm stores every product definition, so retrieval selection never removes search membership. Without `productIds`, `shownProducts` equals `productCount`; with selection it counts only returned definitions. `truncated` appears only on a copy stored by an older build that capped rows, until the ingest-content re-ingest (Decision 19) replaces it. `ICSA-22-167-14` has 585 definitions; the products section carries their exact full names and identification metadata as well as version labels.
+The `products` arm stores every product definition, so retrieval selection never removes search membership. `productCount` and `vendorCount` describe the document. `shownProducts` counts returned definitions after both filters. `truncated` appears only on a copy stored by an older build that capped rows, until the ingest-content re-ingest (Decision 19) replaces it. `ICSA-22-167-14` has 585 definitions; the products section carries their exact full names and identification metadata as well as version labels.
+
+**Product evidence.** When a product selector accompanies `vulnerabilities`, set `productScoped: true` and explain the exclusions and recovery in `productScopeNotice`. For each selected CVE, intersect every status list and each score, remediation, flag and threat's product IDs with the returned definitions. Keep rows with at least one match, retaining ID order, duplicates and original group references. Preserve CVE metadata and the entry itself even if all evidence falls away. `publishedScoreCount` counts scores before projection, so a caller can distinguish no published scores from none matching this selection. Omit the product selectors to inspect unscoped or unresolved evidence.
 
 **Product-tree flattening.** Walk `product_tree.branches` recursively, carrying the branch-category path. `vendor` opens a vendor; `product_family` and `product_name` build the product label; `product_version` and `product_version_range` become version entries tagged with their `kind`; `specification`, `service_pack`, and `patch_level` (7 occurrences total) append to the version label. A leaf's `product.product_id` is the `CSAFPID-*` token the vulnerability entries reference, so it is kept — it is how a caller maps a CVE to the exact affected versions.
 
@@ -635,12 +642,16 @@ The `products` arm stores every product definition, so retrieval selection never
 | `mirror_busy` | `ServiceUnavailable` (`retryable: true`) | A SQLite busy/locked failure prevents opening the index | Retry this lookup shortly; `cisa_list_reference` topic `sources` reports the temporary busy state. |
 | `mirror_unavailable` | `ConfigurationError` | The index store cannot be opened: not writable, read-only, a missing directory, a path through a file, or a file that is not a SQLite database | `The ICS advisory index cannot be opened at its configured location; the server operator must set CISA_CSAF_MIRROR_PATH to a writable path and restart. Retrying will not help, but cisa_check_cve_status, cisa_search_kev, cisa_get_ssvc, and cisa_get_alerts still work.` |
 | `unknown_section` | `ValidationError` | `sections` names a key this advisory does not carry | `Request a section listed in the error message, or omit sections to read the advisory.` |
-| `cves_need_vulnerabilities_section` | `ValidationError` | `cves` is set but `sections` lacks `"vulnerabilities"` — nothing to narrow. Thrown in the handler before the index read, so the recovery hint reaches the caller | `Add "vulnerabilities" to sections, or omit sections so cves selects the vulnerabilities section on its own.` |
-| `unknown_cve` | `ValidationError` | A `cves` entry names a CVE this advisory does not cover; the message names only the unknown IDs | `Call this tool without cves to see which CVE IDs the advisory holds — the outline lists them — then pass only those; to find the advisory that covers a CVE, call cisa_search_ics_advisories with cve.` |
+| `cves_need_vulnerabilities_section` | `ValidationError` | Nonempty `cves` with explicit sections missing vulnerabilities | Include `vulnerabilities` or omit `sections` to select all implied sections. |
+| `unknown_cve` | `ValidationError` | An ID falls outside the advisory's CVE list | Read the advisory without selectors or sections to see its CVE list. Use `cisa_search_ics_advisories` to find another advisory by CVE. |
+| `product_ids_need_products_section` | `ValidationError` | Nonempty `productIds` with explicit sections missing products | Include `products` and any other required sections or omit `sections`. |
+| `product_query_needs_products_section` | `ValidationError` | `productQuery` with explicit sections missing products | Include `products` and any other required sections or omit `sections`. |
+| `unknown_product_id` | `ValidationError` | An exact ID has no stored definition in this advisory | Check the ID's case or read `products` without product or CVE filters. |
+| `no_matching_product` | `ValidationError` | No stored definition matches the query and any supplied exact IDs | Broaden the query or inspect the unfiltered definitions. |
 
 A tool miss returns `{ found: false, guidance, indexCheckpoint, indexLastSyncedAt }`. The `cisa://advisory/{advisoryId}` resource returns a typed NotFound error with the checkpoint and last sync in its data. Both messages point to `cisa_search_ics_advisories` and state the index checkpoint and last completed sync. When the date the ID encodes is later than that sync's UTC date and no later than today, both say the advisory may be newer than the index and include its cisa.gov URL (Decision 32). The tool also gives example IDs and points to `cisa_list_reference` with topic `advisory_id_formats`.
 
-When the index holds other IDs with the same canonical base, both miss messages append every such ID in ID order, including an unsuffixed base and letter or numeric revisions. The lookup remains exact and never substitutes a sibling document. An indexed prefix seek followed by canonical-ID validation avoids scanning the corpus or suggesting unrelated prefixes.
+A successful tool or resource read includes `siblingIds` when the index holds other IDs with the same canonical base. Exclude the requested ID after normalization. The list and both miss messages use ID order, including the base and letter or numeric revisions. The lookup never substitutes a sibling or implies which revision supersedes another. An indexed prefix seek followed by canonical-ID validation avoids a corpus scan and unrelated prefix matches.
 
 ---
 
@@ -648,7 +659,7 @@ When the index holds other IDs with the same canonical base, both miss messages 
 
 **Description**
 
-> List recent CISA publications from the combined advisories, alerts, or ICS advisories feed. Cursors continue within the available window. Upstream provides no pagination, history, or date-range query. See window.oldest and window.newest for the dates the window covers. For ICS advisory history beyond the window, use cisa_search_ics_advisories.
+> List recent CISA publications from the combined advisories, alerts, or ICS advisories feed. Both detail modes list the CVEs cited in each title and full feed description, even when the summary is capped. Citations do not establish applicability or KEV membership. Cursors continue within the available 30-item rolling window. Upstream provides no pagination, history, or date-range query. See window.oldest and window.newest for the dates the window covers. For ICS advisory history beyond the window, use cisa_search_ics_advisories.
 
 | Param | Type | Notes |
 |:---|:---|:---|
@@ -663,10 +674,12 @@ When the index holds other IDs with the same canonical base, both miss messages 
 ```
 feed, feedUrl, feedTitle, fetchedAt, stale
 hasMore, cursor?
-items[]: { title, link, pubDate, summary, summaryTruncated,
+items[]: { title, link, pubDate, cves[], summary, summaryTruncated,
            guid, advisoryId?, guidance? }
 window: { itemCount, oldest, newest, upstreamWindowSize: 30 }
 ```
+
+`cves` records standalone CVE IDs from the title followed by the complete stripped description. Normalize case, keep the first occurrence of each ID and return `[]` for no citations. Extracting once before truncation keeps both detail modes and cached or stale pages consistent without fetching linked documents.
 
 `title` is trimmed. `summary` is the item `description` with HTML stripped and entities decoded. Summary detail caps it at 1,200 characters and sets `summaryTruncated` if capped. The cache retains complete normalized text for capped items without an advisory ID so full detail can return it in `summary` with `summaryTruncated: false`. Full detail keeps the cap for linked advisories and adds `guidance` to look them up with `cisa_get_advisory` when capped. `advisoryId` is parsed from an `/ics-advisories/` or `/ics-medical-advisories/` link and uppercased. `guid` carries the upstream node path.
 
@@ -697,7 +710,7 @@ List entries use their record-specific `name`, which includes the identifier and
 | URI template | Params | Handler | Cache hint | Tool coverage |
 |:---|:---|:---|:---|:---|
 | `cisa://kev/{cveId}` | `cveId` (same format as the tools) | Returns one full membership record with `kevFreshness`. Absence from the held snapshot returns `kev_entry_not_found`; a cold source failure returns retryable `catalog_unavailable` with recovery through `cisa_list_reference`. Listing returns the 30 most recently added entries. | Private with a zero TTL on transports that support cache hints. A new check can change the freshness of the same record. | `cisa_check_cve_status` |
-| `cisa://advisory/{advisoryId}` | `advisoryId` (same regex as `cisa_get_advisory`) | Returns one flattened advisory. Applies the same `outlineOnOverflow(doc, { budget: 24_000 })` treatment as `cisa_get_advisory`'s no-`sections` call — a resource template has no `sections` or `cves` parameter to request a follow-up with, so a caller who lands on the outline arm for the largest advisories (up to 1.38 MB) uses `cisa_get_advisory` to pull named sections or vulnerability entries; the outline lists the vulnerabilities section's CVE IDs, through the same shared extractor. `list()` → the 30 most recently revised advisories. | `{ ttlMs: 21_600_000, cacheScope: 'public' }` | `cisa_get_advisory` |
+| `cisa://advisory/{advisoryId}` | `advisoryId` (same regex as `cisa_get_advisory`) | One flattened advisory with the same outline threshold, section sizes, CVE list and optional `siblingIds` as the unfiltered tool. Use the tool to select sections, CVEs or products. `list()` returns the 30 most recently revised advisories. | `{ ttlMs: 21_600_000, cacheScope: 'public' }` | `cisa_get_advisory` |
 
 Both templates get argument completion over a bounded vocabulary: the advisory template completes from the mirror's advisory IDs, the KEV template from the snapshot's CVE IDs, each capped at 100 suggestions.
 
@@ -995,7 +1008,7 @@ The resource's advisory-ID completion prefix escapes `\`, `%`, and `_` and runs 
 `inKev` binds the snapshot's ~1.7k CVE IDs as a single JSON array through `json_each(?)`: measured on the full index, 1.1 ms for the count against 1.4 ms with 1,717 bound parameters and 1.9 ms with a temp table per call, and it has no bound-variable ceiling or connection-scoped state. `kevCves` reuses the full CVE rows the page's 20-CVE preview is already cut from, so it adds no query — 0.04 ms on the heaviest possible page (4,875 membership rows) and 682 bytes of `structuredContent` / 1,646 of `content[]` on a blank 50-result page. Availability is split: `inKev` awaits the snapshot and fails retryably (`catalog_unavailable`), while an unrelated search reads only a snapshot already in memory and, without one, omits `kevCves` with a notice. Awaiting the snapshot there would put a KEV outage — up to a retried 30 s timeout — in front of every advisory search. Rejected: mirroring KEV into the SQLite index, which would add a second refresh path for data the process already holds.
 
 **23. `cves` is the sub-section selector for `vulnerabilities`, and the outline lists the IDs to choose from.**
-The framework's `selectSections` stops at top-level keys by design and leaves sub-section selection to the server. `cves` narrows `vulnerabilities` to the named entries and is validated against the advisory's own CVE list, both errors thrown in the handler so their recovery hints reach the caller. Listing the CVE IDs in both outline arms is what makes the selector usable; it costs up to ~9.3 KB per surface on the 544-CVE advisory, still under the budget. The outline element extends the framework's strip-mode schema instead of reusing it — reused verbatim, the parse would silently drop `cves`. `productIds` separately narrows product definitions using IDs already available in vulnerability status, score, and remediation references; no product-ID list is added to outlines.
+The framework's `selectSections` stops at top-level keys by design and leaves sub-section selection to the server. `cves` narrows `vulnerabilities` to the named entries and is validated against the advisory's own CVE list, both errors thrown in the handler so their recovery hints reach the caller. Listing the CVE IDs in both outline arms is what makes the selector usable; it costs up to ~9.3 KB per surface on the 544-CVE advisory, still under the budget. The outline element extends the framework's strip-mode schema instead of reusing it — reused verbatim, the parse would silently drop `cves`. Product definitions can be numerous, so the outline omits their IDs. A caller can use `productIds` from vulnerability references or find a model with `productQuery`. Projecting both sections at read time keeps unrelated fixes out of a model lookup while preserving the complete advisory for unfiltered reads.
 
 **24. `cisa_check_cve_status` offers a compact projection and an explicit remainder for oversized batches.**
 `summary` keeps the eleven triage fields (`cveId`, `inKev`, dates, `daysUntilDue`, `overdue`, `directive`, vendor and product labels, the ransomware and forensic-triage flags) and reuses `KevRecordSchema`, whose omitted fields are optional. Historically measured on catalog `2026.09.24` over the 200 most recently added CVEs: `structuredContent` 308,063 → 52,734 bytes, `content[]` 298,391 → 60,958 bytes. `full` remains the default; `summaryNote` discloses the projection only under `summary`. The shared read-limit policy accepts up to 1,000 IDs but processes 200 per call, returning every remaining normalized ID as `unprocessedIds` with follow-up guidance. This bounds each response without silently discarding scan results. `CISA_CLAMP_OVERSIZED_INPUTS=false` restores rejection above the workload cap.

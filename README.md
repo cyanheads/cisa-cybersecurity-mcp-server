@@ -40,8 +40,8 @@ CISA's vulnerability data in one place: the Known Exploited Vulnerabilities cata
 | `cisa_search_kev` | Search KEV by vendor, product, CWE, date added, due date, overdue status, ransomware linkage, forensic-triage tier, or directive |
 | `cisa_get_ssvc` | Fetch CISA's published SSVC decision points per CVE and compute the BOD 26-04 timeline for a stated asset exposure |
 | `cisa_search_ics_advisories` | Search ICS advisories by vendor, product, CVE, CWE, KEV membership, CVSS, severity, sector, series, dates, or free text |
-| `cisa_get_advisory` | Read one ICS advisory: affected product versions, per-CVE CVSS and CWE, remediations, sectors, revision history |
-| `cisa_get_alerts` | List CISA's latest items from its advisory, alert, or ICS advisory feed |
+| `cisa_get_advisory` | Read an ICS advisory, find a model number, or check status and remediations for selected products and CVEs |
+| `cisa_get_alerts` | List recent advisory, alert, or ICS feed items with the CVEs each cites |
 
 ### Resources
 
@@ -102,19 +102,22 @@ Both data resources are fully covered by the tools above. The [CISA cybersecurit
 
 ### `cisa_get_advisory` <sub>tool</sub>
 
-- `advisoryId` (optional revision suffix), optional `sections` (`advisory`, `summary`, `notes`, `products`, `vulnerabilities`, `revisionHistory`, `references`, `acknowledgments`), `cves` to pick vulnerability entries, and `productIds` to pick exact, case-sensitive product definitions; `cves` and `productIds` imply their sections
-- Returns `kind: "full"`, or `kind: "outline"` (per-section size estimates plus the CVE IDs) when a read without `sections` exceeds 24,000 serialized UTF-16 code units; re-call with `sections`. Both arms retain advisory identity, source links, and attribution
-- Vulnerability entries retain applicability `flags` and `threats`; remediations, flags, and threats resolve referenced product groups into `productIds` and keep `groupIds`. Undefined groups remain visible without invented product definitions
+- Pass `advisoryId` with its revision suffix if applicable. A read without selectors returns `kind: "full"` or, above 24,000 serialized UTF-16 code units, `kind: "outline"` with section sizes and CVE IDs. Both include the advisory header, source links, attribution and, when available, other indexed IDs with the same base in `siblingIds`.
+- Request any combination of `advisory`, `summary`, `notes`, `products`, `vulnerabilities`, `revisionHistory`, `references` and `acknowledgments` in `sections`. Use `cves` to select vulnerability entries and `productIds` for exact, case-sensitive definitions. Omitted or empty `sections` selects the sections these filters need. An explicit list must include them.
+- `productQuery` matches a literal substring of product names, full definition names or string values inside `identificationHelper`. Matching ignores case and requires two characters after trimming. With `productIds`, only definitions matching both are returned. `shownProducts` counts matches and `productCount` counts all definitions. Relationship components require separate lookups.
+- To get a model's fixes, try `{"advisoryId":"ICSA-22-167-14","productQuery":"6ES7511-1AK01-0AB0","cves":["CVE-2022-0778"]}`. This selects `CSAFPID-0393` and its vendor fix.
+- When a product filter accompanies `vulnerabilities`, `productScoped: true` means status, scores, remediations, flags and threats cover only matching product IDs. CVE entries remain even if nothing matches. Omit both product filters to see all evidence, including entries with no resolved product. Remediations, flags and threats retain the original `groupIds`.
 - Vulnerability entries include their own `references` separately from the advisory's document-level references. `cvssV4Vector` is present when FIRST calculator links for that vulnerability identify one unambiguous CVSS v4 vector
 - Request `sections: ["notes"]` for document-wide vendor workarounds and recommendations. Per-CVE remediations remain under `vulnerabilities`.
 - An ID not in the index returns `found: false` with `guidance`, `indexCheckpoint`, and `indexLastSyncedAt`; the guidance names indexed revisions with the same base ID and notes when the advisory may be newer than the index. It never substitutes a different advisory
-- Typed errors: `mirror_not_ready` and `mirror_busy` (retryable), `mirror_unavailable`, `unknown_section`, `unknown_cve`, `cves_need_vulnerabilities_section`, `unknown_product_id`, `product_ids_need_products_section`
+- Typed errors include `mirror_not_ready` and `mirror_busy` (retryable), `mirror_unavailable`, `unknown_section`, `unknown_cve`, `cves_need_vulnerabilities_section`, `unknown_product_id`, `product_ids_need_products_section`, `product_query_needs_products_section` and `no_matching_product`.
 
 ---
 
 ### `cisa_get_alerts` <sub>tool</sub>
 
 - `feed` selects `advisories` (default), `alerts`, or `ics`. The page size defaults to 30. `since` (`YYYY-MM-DD`) filters within the available window, whose coverage dates are reported in `window.oldest` and `window.newest`. `hasMore` and an opaque `cursor` continue after the last returned item within the same feed. An unavailable anchor returns an empty page with restart guidance
+- Each item's `cves` lists the distinct CVE IDs cited in its title and complete HTML-stripped description, in first-mention order. Both detail modes return the same list, including `[]` when neither field cites a CVE. Check KEV membership separately.
 - Items carry `title`, `link`, `pubDate`, and `summary` with HTML stripped. The default `detail: "summary"` caps descriptions at 1,200 characters and flags them with `summaryTruncated`. Use `detail: "full"` to read complete feed descriptions for items without an `advisoryId`. Capped items with an `advisoryId` include guidance to call `cisa_get_advisory` when full detail is requested
 - Every response carries `fetchedAt` and `stale`; if a refresh fails, the last window is returned as stale with retry guidance, and a stale empty result doesn't prove nothing was published. With no cached window, `feed_unavailable` (retryable)
 
@@ -129,7 +132,7 @@ Both data resources are fully covered by the tools above. The [CISA cybersecurit
 
 ### `cisa://advisory/{advisoryId}` <sub>resource</sub>
 
-- One flattened advisory as `application/json`, with the same serialized-size threshold as `cisa_get_advisory`; the template takes no `sections`, `cves`, or `productIds`, so follow an outline up with the tool
+- One flattened advisory as `application/json`, with the same outline threshold and optional `siblingIds` as `cisa_get_advisory`. Use the tool for section, CVE and product selection.
 - Listing returns the 30 most recently revised advisories, each named by advisory ID and advisory title. `advisoryId` completes from the index, up to 100 suggestions
 
 ## Features

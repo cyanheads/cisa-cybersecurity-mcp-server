@@ -4,7 +4,7 @@ description: Use cisa_* tools to triage vulnerability lists and trace ICS adviso
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.3"
+  version: "1.4"
 ---
 
 ## Scope
@@ -14,7 +14,7 @@ Use CISA evidence to prioritize an existing vulnerability inventory or investiga
 ## Identifiers
 
 - Carry CVE IDs from the inventory into KEV and SSVC lookups, or from advisory results into per-CVE investigation. A CWE describes a weakness class; it is not a substitute for a CVE or an affected-product match.
-- Take advisory IDs from cisa_search_ics_advisories or an ICS feed result. An advisory ID identifies the document; its listed CVEs identify the vulnerabilities within it.
+- Take advisory IDs from cisa_search_ics_advisories or an ICS feed result. When `siblingIds` lists other documents, compare their revision histories before choosing which to cite. A shared base ID alone establishes no supersession order.
 - Take product IDs from the selected advisory's vulnerability status, score, remediation, flag, or threat references. Preserve their spelling and case, and resolve them against that same advisory's product definitions. They are opaque identifiers, not version strings or identifiers shared across advisories.
 - A relationship product definition references component product IDs. Retrieve those definitions separately; selecting the relationship does not expand them.
 
@@ -39,8 +39,10 @@ For ICS applicability, pass the inventory's CVE list to cisa_search_ics_advisori
 
 **Read large advisories in hops.** Use the outline's section names and complete CVE list to request the evidence needed for the current question. Read selected vulnerability entries before requesting their referenced products; for relationship definitions, make the additional component lookup. Explicit selections return the selected content even when large, so request only the sections and identifiers needed for the question. Request the `notes` section for document-wide vendor guidance, then read the relevant CVE's remediations for product-specific actions.
 
+**Start from a model number.** Pass the model to cisa_get_advisory in `productQuery`. Check the returned names, identifiers and version ranges against the inventory, then use the matching `productIds` with `cves` to isolate the relevant fixes. If a CVE has no matching evidence, repeat with just `advisoryId` and `cves` to check for unscoped guidance, unresolved groups and relationship IDs before drawing a conclusion.
+
 **Find the originating vendor bulletin.** Search ICS advisories with the bulletin identifier in `q`, then use the returned vendor advisory link to trace the source. Check the index coverage notice before drawing conclusions from a miss.
 
 **Distinguish additions, revisions, and recent publications.** Use KEV additions for newly listed CVEs; they cannot reveal edits to existing KEV entries. Use advisory revision history and revision-date searches for changes to ICS documents. Use cisa_get_alerts for the available recent feed window, following its cursors within that window. If a continuation anchor is unavailable, report the gap and restart without a cursor; do not assume that every intervening publication was retrieved. Inspect freshness and coverage before describing a requested period as complete. The feed cannot establish historical absence; use the ICS advisory index for older ICS documents.
 
-**Read beyond a feed excerpt.** When a capped feed item lacks an advisory ID, reissue the feed page with `detail: "full"`. When the item has an advisory ID, use cisa_get_advisory.
+**Read beyond a feed excerpt.** Use the item's `cves` to follow citations beyond the excerpt. Confirm applicability in the advisory itself. When a capped item lacks an advisory ID, reissue the feed page with `detail: "full"`. When it has an advisory ID, use cisa_get_advisory.
