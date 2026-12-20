@@ -54,6 +54,10 @@ Both data resources are fully covered by the tools above. The [CISA cybersecurit
 
 ## Capability reference
 
+Use canonical IDs with clients that validate input patterns locally. The server also accepts spaces or underscores between ID parts, such as `CVE 2021 44228`, `CWE_79` and `ICSMA_26_253_02`. In resource URIs, encode spaces as `%20`. A year prefix can include a trailing separator, as in `CVE-2026-`.
+
+Vendor and product filters match literal text regardless of case, accents, typographic dashes, curly quotes and space variants. For example, `Drager` matches `Dräger`. Results preserve the original labels. On any paged tool, omit `cursor` or send `""` for the first page.
+
 ### `cisa_list_reference` <sub>tool</sub>
 
 - One required `topic`: `directives`, `kev_fields`, `ssvc_values`, `sectors`, `advisory_id_formats`, `severity_bands`, or `sources`; reads in-process state only, so it answers while other tools are failing
@@ -72,7 +76,7 @@ Both data resources are fully covered by the tools above. The [CISA cybersecurit
 ### `cisa_search_kev` <sub>tool</sub>
 
 - Filters AND together: `vendorProject` and `product` (CISA's own labels, not CPE names), `nameContains`, `cwe`, `cveIdPrefix`, `dateAddedFrom` / `dateAddedTo`, `dueBefore` / `dueAfter`, `overdue`, `ransomware`, `forensicTriage`, `directive` (`BOD 26-04` / `BOD 22-01` / `none`); up to 100 per page (default 25) with an opaque `cursor`; sorts by `dateAdded` (default) or `dueDate`
-- `vendorProject` and `product` match case-insensitive substrings and require at least two characters after trimming surrounding whitespace
+- `vendorProject` and `product` require at least two characters after trimming surrounding whitespace. Keep `nameContains` within 512 UTF-16 code units to avoid `search_text_too_long`.
 - Reports `totalCount` and `appliedFilters`. A zero-hit result explains which filters exclude entries and what dropping one would restore. When a vendor or product spelling matches nothing, the notice suggests catalog labels sharing a word with it and gives their entry counts. `nameContains` searches a-z and 0-9 after folding case and accents, and the notice names any other characters it dropped
 - `detail: "summary"` returns the eleven triage fields used by `cisa_check_cve_status`; `full` remains the default. Each call chooses its own detail, including cursor continuations. Non-final pages point to the cursor and suggest a larger limit only below the 100-row maximum
 - Keep the same filters and sort when continuing with a cursor. Each request chooses its page size. An `invalid_cursor` error gives instructions to restart or resume the original query.
@@ -86,17 +90,18 @@ Both data resources are fully covered by the tools above. The [CISA cybersecurit
 - Per CVE: `found`, `exploitation`, `automatable`, `technicalImpact`, `cvss` and `cwes` where CISA published them, and `bod2604.timelines[]` (`tableRow`, `remediationTimelineDays`, `forensicTriageRequired`); a KEV entry adds `kevAssigned`. `assignmentAgrees` compares the day count and forensic-triage requirement when both timelines are comparable, exposure is stated, and the KEV entry cites BOD 26-04
 - Recognized SSVC values are normalized without regard to case. Unsupported Automatable or Technical Impact values retain the published evidence with guidance, omitting only the computed timeline and agreement. `echo.requested` counts every submitted ID, while result totals count only processed IDs
 - Each result carries `outcome`: `ssvc`, `not_found`, `no_cisa_container`, `no_ssvc_metric`, or `fetch_failed`. `foundCount`, `notFoundCount`, and `failedCount` separate published SSVC, confirmed misses, and unavailable lookups; `enrichment_source_unavailable` (retryable) fires when every processed lookup fails
+- If the KEV catalog cannot load, `catalog_unavailable` is retryable. Check `cisa_list_reference` with `topic: "sources"` for catalog status.
 
 ---
 
 ### `cisa_search_ics_advisories` <sub>tool</sub>
 
-- Full-text `q` searches titles, vendor and product names, and originating vendor advisory summaries. It also finds components named in advisory summaries, vulnerability summary and description notes, and CWE names. A CVE, CWE, or CISA advisory ID in the query gets guidance for an exact lookup.
-- Filter by `vendor`, `product` (case-insensitive substrings of at least two characters after trimming), `cve`, `cves`, `cwe`, `inKev`, `cvssMin` / `cvssMax`, `severity`, `sector`, `series` (`ICSA` / `ICSMA`), `publisher` (`coordinator` / `other`), `publishedFrom` / `publishedTo`, or `revisedFrom` / `revisedTo`. Sort by `revised` (default), `published`, `maxCvss`, or `relevance` (requires `q`). Request up to 50 rows per page (default 20). Continue with the same filters and sort.
+- Full-text `q` searches titles, vendor, product and product family names, and originating vendor advisory summaries. It also finds components named in advisory summaries, vulnerability summary and description notes, and CWE names. A CVE, CWE, or CISA advisory ID in the query gets guidance for an exact lookup.
+- Filter by `vendor`, `product` (including product families, at least two characters after trimming), `cve`, `cves`, `cwe`, `inKev`, `cvssMin` / `cvssMax`, `severity`, `sector`, `series` (`ICSA` / `ICSMA`), `publisher` (`coordinator` / `other`), `publishedFrom` / `publishedTo`, or `revisedFrom` / `revisedTo`. Sort by `revised` (default), `published`, `maxCvss`, or `relevance` (requires `q`). Request up to 50 rows per page (default 20). Continue with the same filters and sort.
 - Supply up to 1,000 IDs in `cves` to match any of them. If `cve` is also set, both inputs contribute. Each row's `matchedCves` includes every requested ID that advisory covers, even beyond its 20-CVE preview. With complete coverage, `unmatchedCves` lists requested IDs absent from the entire index across all pages and filters. A partial index supplies positive matches and explains the coverage gap.
 - Republished advisories include `vendorAdvisories` when the source document identifies originating vendor references. A notice flags incomplete coverage of vendor advisory text while an older index re-ingests
-- Results carry `advisoryId`, up to 20 `cves` with `cveCount`, `kevCves`, `maxCvss` with `severityDerived`, `sectors`, `url`, `csafUrl`, and `attribution`, plus `totalCount` and `appliedFilters`. A zero-hit result explains the filters against indexed rows and flags incomplete coverage. If the KEV snapshot hasn't loaded, the notice explains why `kevCves` is absent. Non-final pages point to the cursor and suggest a larger limit only below the 50-row maximum.
-- Typed errors include `mirror_not_ready`, `mirror_busy`, and `catalog_unavailable` (retryable), `mirror_unavailable`, `invalid_cursor`, `invalid_cvss_range`, `invalid_date_range`, `relevance_sort_without_query`, and `empty_search_text`.
+- Results carry `advisoryId`, up to 20 `cves` with `cveCount`, `kevCves`, `maxCvss` with `severityDerived`, `sectors`, `url`, `csafUrl`, and `attribution`, plus `totalCount` and `appliedFilters`. A zero-hit result explains the filters against indexed rows and flags incomplete coverage. For a vendor or product that matches nothing on its own, look for suggestions with advisory counts. If the KEV snapshot hasn't loaded, the notice explains why `kevCves` is absent. Non-final pages point to the cursor and suggest a larger limit only below the 50-row maximum.
+- Typed errors include `mirror_not_ready`, `mirror_busy`, and `catalog_unavailable` (retryable), `mirror_unavailable`, `invalid_cursor`, `invalid_cvss_range`, `invalid_date_range`, `relevance_sort_without_query`, and `empty_search_text`. Keep `q`, `vendor` and `product` within 512 UTF-16 code units each to avoid `search_text_too_long`.
 
 ---
 
@@ -104,7 +109,7 @@ Both data resources are fully covered by the tools above. The [CISA cybersecurit
 
 - Pass `advisoryId` with its revision suffix if applicable. A read without selectors returns `kind: "full"` or, above 24,000 serialized UTF-16 code units, `kind: "outline"` with section sizes and CVE IDs. Both include the advisory header, source links, attribution and, when available, other indexed IDs with the same base in `siblingIds`.
 - Request any combination of `advisory`, `summary`, `notes`, `products`, `vulnerabilities`, `revisionHistory`, `references` and `acknowledgments` in `sections`. Use `cves` to select vulnerability entries and `productIds` for exact, case-sensitive definitions. Omitted or empty `sections` selects the sections these filters need. An explicit list must include them.
-- `productQuery` matches a literal substring of product names, full definition names or string values inside `identificationHelper`. Matching ignores case and requires two characters after trimming. With `productIds`, only definitions matching both are returned. `shownProducts` counts matches and `productCount` counts all definitions. Relationship components require separate lookups.
+- `productQuery` matches a literal substring of product names, families, full definition names or string values inside `identificationHelper`. Matching ignores case and requires two characters after trimming. With `productIds`, only definitions matching both are returned. `shownProducts` counts matches and `productCount` counts all definitions. Relationship components require separate lookups.
 - To get a model's fixes, try `{"advisoryId":"ICSA-22-167-14","productQuery":"6ES7511-1AK01-0AB0","cves":["CVE-2022-0778"]}`. This selects `CSAFPID-0393` and its vendor fix.
 - When a product filter accompanies `vulnerabilities`, `productScoped: true` means status, scores, remediations, flags and threats cover only matching product IDs. CVE entries remain even if nothing matches. Omit both product filters to see all evidence, including entries with no resolved product. Remediations, flags and threats retain the original `groupIds`.
 - Vulnerability entries include their own `references` separately from the advisory's document-level references. `cvssV4Vector` is present when FIRST calculator links for that vulnerability identify one unambiguous CVSS v4 vector
@@ -116,7 +121,7 @@ Both data resources are fully covered by the tools above. The [CISA cybersecurit
 
 ### `cisa_get_alerts` <sub>tool</sub>
 
-- `feed` selects `advisories` (default), `alerts`, or `ics`. The page size defaults to 30. `since` (`YYYY-MM-DD`) filters within the available window, whose coverage dates are reported in `window.oldest` and `window.newest`. `hasMore` and an opaque `cursor` continue after the last returned item within the same feed. An unavailable anchor returns an empty page with restart guidance
+- `feed` selects `advisories` (default), `alerts`, or `ics`. The default page holds up to 10 items. Pass `limit: 30` for the entire available window. `since` (`YYYY-MM-DD`) filters within the available window, whose coverage dates are reported in `window.oldest` and `window.newest`. `hasMore` and an opaque `cursor` continue after the last returned item within the same feed. An unavailable anchor returns an empty page with restart guidance
 - Each item's `cves` lists the distinct CVE IDs cited in its title and complete HTML-stripped description, in first-mention order. Both detail modes return the same list, including `[]` when neither field cites a CVE. Check KEV membership separately.
 - Items carry `title`, `link`, `pubDate`, and `summary` with HTML stripped. The default `detail: "summary"` caps descriptions at 1,200 characters and flags them with `summaryTruncated`. Use `detail: "full"` to read complete feed descriptions for items without an `advisoryId`. Capped items with an `advisoryId` include guidance to call `cisa_get_advisory` when full detail is requested
 - Every response carries `fetchedAt` and `stale`; if a refresh fails, the last window is returned as stale with retry guidance, and a stale empty result doesn't prove nothing was published. With no cached window, `feed_unavailable` (retryable)

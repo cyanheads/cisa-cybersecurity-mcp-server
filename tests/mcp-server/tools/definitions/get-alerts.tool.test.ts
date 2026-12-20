@@ -238,37 +238,68 @@ describe('cisa_get_alerts', () => {
     }
   });
 
-  it('walks every page of a warm window once and preserves the default 30-item read', async () => {
+  const rollingGuids = Array.from({ length: 30 }, (_, index) => `/node/${30 - index}`);
+
+  it.each(['summary', 'full'] as const)(
+    'reads a stable window in three default %s pages',
+    async (detail) => {
+      const http = createFetchMock([
+        { match: FEED_URLS.alerts, respond: () => new Response(buildRollingFeed()) },
+      ]);
+      http.install();
+      try {
+        const query = { feed: 'alerts', detail } as const;
+        const all = await runToolContract(getAlertsTool, { ...query, limit: 30 });
+        const expected = getAlertsTool.output.parse(all.structuredContent);
+        expect(expected.items.map((item) => item.guid)).toEqual(rollingGuids);
+        let cursor: string | undefined;
+        for (const start of [0, 10, 20]) {
+          const result = await runToolContract(getAlertsTool, { ...query, cursor });
+          const page = getAlertsTool.output.parse(result.structuredContent);
+          expect(page.items).toEqual(expected.items.slice(start, start + 10));
+          expect(page.hasMore).toBe(start < 20);
+          const text = firstText(result.content);
+          expect(text).toContain('10 item(s) shown');
+          if (start < 20) {
+            expect(result.structuredContent).toMatchObject({ truncated: true, shown: 10, cap: 10 });
+            expect(page.cursor).toBeTruthy();
+            expect(text).toContain(`Next cursor:** \`${page.cursor}\``);
+          } else {
+            expect(page.cursor).toBeUndefined();
+            expect(text).not.toContain('Next cursor');
+          }
+          cursor = page.cursor;
+        }
+        expect(http.calls).toHaveLength(1);
+      } finally {
+        http.restore();
+      }
+    },
+  );
+
+  it('walks every page of a warm window once and preserves a clamped 30-item read', async () => {
     const http = createFetchMock([
       { match: FEED_URLS.advisories, respond: () => new Response(buildRollingFeed()) },
     ]);
     http.install();
     try {
       const full = await runToolContract(getAlertsTool, { limit: 31 });
+      expect(await runToolContract(getAlertsTool, { cursor: '', limit: 31 })).toEqual(full);
       expect(full.structuredContent).toMatchObject({ hasMore: false, window: { itemCount: 30 } });
       expect(full.structuredContent).not.toHaveProperty('notice');
+      const { fetchedAt } = getAlertsTool.output.parse(full.structuredContent);
       const ids: string[] = [];
       let cursor: string | undefined;
       for (let page = 0; page < 15; page++) {
-        const result = await runToolContract(getAlertsTool, {
-          limit: 2,
-          ...(cursor ? { cursor } : {}),
-        });
-        const structured = result.structuredContent as {
-          items: Array<{ guid: string }>;
-          cursor?: string;
-          hasMore: boolean;
-          fetchedAt: string;
-        };
+        const result = await runToolContract(getAlertsTool, { limit: 2, cursor });
+        const structured = getAlertsTool.output.parse(result.structuredContent);
         ids.push(...structured.items.map((item) => item.guid));
         expect(structured.hasMore).toBe(page < 14);
-        expect(structured.fetchedAt).toBe(
-          (full.structuredContent as { fetchedAt: string }).fetchedAt,
-        );
+        expect(structured.fetchedAt).toBe(fetchedAt);
         if (structured.cursor) expect(JSON.stringify(result.content)).toContain(structured.cursor);
         cursor = structured.cursor;
       }
-      expect(ids).toEqual(Array.from({ length: 30 }, (_, index) => `/node/${30 - index}`));
+      expect(ids).toEqual(rollingGuids);
       expect(cursor).toBeUndefined();
       expect(http.calls).toHaveLength(1);
     } finally {
@@ -333,7 +364,9 @@ describe('cisa_get_alerts', () => {
   });
 
   it.each([
+    ' ',
     'not-json',
+    `${Buffer.from(JSON.stringify({ feed: 'alerts', guid: '/node/1' })).toString('base64url')}!`,
     Buffer.from(JSON.stringify({ feed: 'ics', guid: '/node/1' })).toString('base64url'),
   ])('rejects invalid or mismatched cursors before fetching: %s', async (cursor) => {
     const fetch = vi.spyOn(globalThis, 'fetch');
@@ -409,7 +442,7 @@ describe('cisa_get_alerts', () => {
       resetServerConfig();
     }
   });
-  it('preserves the default whole available window and normalized GUID order', async () => {
+  it('returns all items from a short window in normalized GUID order', async () => {
     const http = createFetchMock([
       { match: FEED_URLS.advisories, respond: () => new Response(buildAdvisoriesFeed()) },
     ]);
@@ -729,10 +762,10 @@ describe('cisa_get_alerts', () => {
     }
   }, 20000);
 
-  it('defaults feed to advisories and limit to the upstream window size', () => {
+  it('defaults feed to advisories and limit to ten items', () => {
     const input = getAlertsTool.input.parse({});
     expect(input.feed).toBe('advisories');
-    expect(input.limit).toBe(30);
+    expect(input.limit).toBe(10);
   });
 
   it('keeps the cold feed_unavailable recovery contract on both surfaces', async () => {

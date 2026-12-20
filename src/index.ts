@@ -32,6 +32,7 @@ await createApp({
 
   /* No handler returns ctx.requestInput, so nothing needs a durable session. */
   sessionMode: 'stateless',
+  decodeResourceParams: true,
   usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
 
   tools: allToolDefinitions,

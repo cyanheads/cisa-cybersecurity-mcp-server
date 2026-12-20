@@ -34,6 +34,7 @@ import {
 import { logger } from '@cyanheads/mcp-ts-core/utils';
 import type { SeverityBand } from '@/reference/cvss.js';
 import type { SectorName } from '@/reference/sectors.js';
+import { labelNeedle, rankLabels } from '@/services/label-search.js';
 import { assertSearchTextLength } from '@/services/search-text.js';
 import {
   CWE_INGEST_CONTENT_VERSION,
@@ -45,7 +46,7 @@ import {
   readIngestCompletion,
   readIngestContentVersion,
 } from './ingest.js';
-import { ADVISORY_ID_PATTERN, advisoryIdBase, toFtsMatch, toSubstringGlob } from './normalize.js';
+import { ADVISORY_ID_PATTERN, advisoryIdBase, toFtsMatch } from './normalize.js';
 import {
   ADVISORIES_FTS,
   ADVISORIES_TABLE,
@@ -288,16 +289,21 @@ function filterClauses(
       toFtsMatch(filters.q),
     );
   }
-  /* SQLite refuses a GLOB pattern over 50,000 bytes, which a class per non-ASCII
-   * letter reaches at about 8,300 characters; the shared ceiling keeps that
-   * refusal from ever reaching a caller as a raw SQLite error. */
   if (filters.vendor) {
     assertSearchTextLength(filters.vendor, 'vendor');
-    add('vendor', 'LOWER(a.vendorsText) GLOB ?', toSubstringGlob(filters.vendor));
+    add(
+      'vendor',
+      `a.rowid IN (SELECT rowid FROM ${ADVISORIES_TABLE} WHERE instr(vendorsFolded, ?) > 0)`,
+      labelNeedle(filters.vendor, 'vendor'),
+    );
   }
   if (filters.product) {
     assertSearchTextLength(filters.product, 'product');
-    add('product', 'LOWER(a.productsText) GLOB ?', toSubstringGlob(filters.product));
+    add(
+      'product',
+      `a.rowid IN (SELECT rowid FROM ${ADVISORIES_TABLE} WHERE instr(productsFolded, ?) > 0)`,
+      labelNeedle(filters.product, 'product'),
+    );
   }
   if (requested.length) {
     const single = requested.length === 1 ? requested[0] : undefined;
@@ -347,8 +353,7 @@ function filterClauses(
 /**
  * Escape `\`, `%`, and `_` for a `LIKE … ESCAPE '\'` pattern, so caller text
  * matches literally — an advisory-ID prefix of `ICSA_25` must not match
- * `ICSA-25`. The `vendor` and `product` filters match through GLOB instead
- * ({@link toSubstringGlob}), which has no `%` or `_` wildcard.
+ * `ICSA-25`. The vendor and product filters use literal instr comparisons.
  */
 function escapeLike(value: string): string {
   return value.replace(/[\\%_]/g, '\\$&');
@@ -750,6 +755,35 @@ export class CsafMirrorService {
     }));
   }
 
+  /** Compute suggestions only on standalone misses, in the same read snapshot as the counts. */
+  private diagnoseMiss(
+    handle: SqliteHandle,
+    clauses: FilterClause[],
+    filters: AdvisorySearchFilters,
+  ) {
+    const counts = this.readFilterCounts(handle, clauses);
+    for (const count of counts) {
+      const field = count.filter;
+      if (count.alone || (field !== 'vendor' && field !== 'product')) continue;
+      const value = filters[field];
+      if (!value) continue;
+      // An empty intersection of the other filters falls back to the whole index.
+      const others =
+        counts.length > 1 && count.restoredByDropping > 0
+          ? clauses.filter((c) => c.filter !== field)
+          : [];
+      const where = others.length ? `WHERE ${others.map((c) => c.sql).join(' AND ')}` : '';
+      const rows = handle
+        .prepare<{ label: string; n: number }>(
+          `SELECT l.value AS label,COUNT(*) AS n FROM ${ADVISORIES_TABLE} a, json_each(a.labelLists,'$.${field}') l ${where} GROUP BY l.value`,
+        )
+        .all(...others.flatMap((c) => c.params));
+      const labels = new Map(rows.map(({ label, n }) => [label, n]));
+      count.suggestions = rankLabels(value, labels, (text) => text.match(/[\p{L}\p{N}]+/gu) ?? []);
+    }
+    return counts;
+  }
+
   /**
    * Search the index. Filters AND together and are applied against the whole
    * corpus.
@@ -837,7 +871,7 @@ export class CsafMirrorService {
       return {
         total,
         ...(partial ? { failedDocumentCount } : {}),
-        ...(total === 0 ? { filterCounts: this.readFilterCounts(handle, clauses) } : {}),
+        ...(total === 0 ? { filterCounts: this.diagnoseMiss(handle, clauses, filters) } : {}),
         ...(coverageNeeded ? { coverage: this.readCoverageCounts(handle) } : {}),
         ...(needsIngestVersion ? { ingestContentVersion } : {}),
         ...(identifiers.length > 0

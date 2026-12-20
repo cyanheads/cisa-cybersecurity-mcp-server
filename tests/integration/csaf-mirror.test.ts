@@ -33,6 +33,7 @@ import {
 import { CSAF_OT_BASE, toSubstringGlob } from '@/services/csaf-mirror/normalize.js';
 import { advisoryStoreSpec } from '@/services/csaf-mirror/schema.js';
 import type { AdvisorySearchFilters } from '@/services/csaf-mirror/types.js';
+import { labelNeedle } from '@/services/label-search.js';
 import { MAX_SEARCH_TEXT_LENGTH } from '@/services/search-text.js';
 import {
   buildOversizedAdvisory,
@@ -103,6 +104,7 @@ describe('CsafMirrorService — real ingest path', () => {
     { version: 2, state: 'indexed' },
     { version: 3, state: 'indexed' },
     { version: 3, state: 'pending' },
+    { version: 4, state: 'indexed' },
   ])(
     'upgrades v$version ($state), backfills narrative, and keeps triggers in sync',
     async ({ version, state }) => {
@@ -112,19 +114,30 @@ describe('CsafMirrorService — real ingest path', () => {
         vendorAdvisories: _projection,
         vendorAdvisoriesText: _text,
         narrativeText: _narrative,
+        vendorsFolded: _vendorFold,
+        productsFolded: _productFold,
+        labelLists: _labelLists,
         ...columns
       } = current.columns;
       const old = sqliteMirrorStore({
         ...current,
         columns:
-          version === 3
-            ? { ...columns, vendorAdvisories: 'TEXT', vendorAdvisoriesText: 'TEXT' }
-            : columns,
+          version === 4
+            ? {
+                ...columns,
+                vendorAdvisories: 'TEXT',
+                vendorAdvisoriesText: 'TEXT',
+                narrativeText: 'TEXT',
+              }
+            : version === 3
+              ? { ...columns, vendorAdvisories: 'TEXT', vendorAdvisoriesText: 'TEXT' }
+              : columns,
         fts: [
           'title',
           'vendorsText',
           'productsText',
-          ...(version === 3 ? ['vendorAdvisoriesText'] : []),
+          ...(version >= 3 ? ['vendorAdvisoriesText'] : []),
+          ...(version === 4 ? ['narrativeText'] : []),
         ],
         migrations: (current.migrations ?? []).filter((migration) => migration.version <= version),
         version,
@@ -138,6 +151,16 @@ VALUES ('ICSA-26-260-07', 'OldTitle', 'OldVendor', 'OldProduct', ?);
         .run(
           JSON.stringify({
             summary: { summaryText: 'OldDocumentSummary' },
+            products: {
+              vendors: [
+                {
+                  name: 'OldVendor',
+                  products: [
+                    { name: 'OldProduct', family: 'Álpha Series', versions: [{ name: 'EME‑60' }] },
+                  ],
+                },
+              ],
+            },
             vulnerabilities: [
               { notes: [{ category: 'details', text: 'HiddenDetails' }] },
               {
@@ -150,7 +173,11 @@ VALUES ('ICSA-26-260-07', 'OldTitle', 'OldVendor', 'OldProduct', ?);
             ],
           }),
         );
-      if (version === 3)
+      if (version === 4)
+        oldHandle.exec(
+          "UPDATE ics_advisories SET narrativeText = 'OldDocumentSummary OldCweName OldVulnerabilitySummary OldVulnerabilityDescription'",
+        );
+      if (version >= 3)
         oldHandle.exec("UPDATE ics_advisories SET vendorAdvisoriesText = 'OldVendorRef'");
       // Core creates an empty FTS table and drops the old sync triggers before migrations.
       if (state === 'pending') oldHandle.exec('DROP TABLE ics_advisories_fts');
@@ -180,7 +207,15 @@ WHERE ics_advisories_fts MATCH ?
           expect(search(term), term).toEqual(['ICSA-26-260-07']);
         }
         expect(search('HiddenDetails')).toEqual([]);
-        expect(search('OldVendorRef')).toEqual(version === 3 ? ['ICSA-26-260-07'] : []);
+        expect(search('OldVendorRef')).toEqual(version >= 3 ? ['ICSA-26-260-07'] : []);
+        expect(search('Alpha')).toEqual(['ICSA-26-260-07']);
+        expect(
+          handle
+            .prepare(
+              "SELECT advisoryId FROM ics_advisories WHERE instr(productsFolded, 'alpha series') AND instr(productsFolded,'eme-60') AND instr(vendorsFolded,'oldvendor') AND NOT instr(productsFolded, 'eme-60 | alpha series')",
+            )
+            .all(),
+        ).toEqual([{ advisoryId: 'ICSA-26-260-07' }]);
         expect(search('VendorRef')).toEqual([]);
         expect(search('NewNarrative')).toEqual([]);
         handle.exec(`
@@ -1574,7 +1609,18 @@ WHERE advisoryId = 'ICSA-26-260-08';
         },
         product_tree: {
           branches: [
-            { ...vendorBranch, name: vendor, branches: [{ ...productBranch, name: product }] },
+            {
+              ...vendorBranch,
+              name: vendor,
+              branches: [
+                {
+                  category: 'product_family',
+                  name: 'NÉXUS Series',
+                  branches: [{ ...productBranch, name: product }],
+                },
+              ],
+            },
+            ...SPARSE_ADVISORY.product_tree.branches,
           ],
         },
       };
@@ -1601,6 +1647,7 @@ WHERE advisoryId = 'ICSA-26-260-08';
                 ['ICSA-17-045-02', 'GeutebrÃ¼ck', 'G-Cam EFD-2250'],
                 ['ICSA-17-045-03', 'Weidmüller', 'ÜberPanel 5'],
                 ['ICSA-17-045-04', 'Acme_Corp', 'Widget 100%'],
+                ['ICSA-17-045-05', 'Dräger', 'Black Box’s 控制器‑60 R2 | Straße'],
               ].map(([id, vendor, product]) => ({
                 name: `CSAF-develop/csaf_files/OT/white/2017/${(id as string).toLowerCase()}.json`,
                 data: JSON.stringify(withLabels(id as string, vendor as string, product as string)),
@@ -1615,6 +1662,72 @@ WHERE advisoryId = 'ICSA-26-260-08';
         http.restore();
       }
     }, 30000);
+
+    it('retains the exact non-Latin model text and vendor in the same advisory', async () => {
+      expect(await ids({ vendor: 'DRÄGER', product: '控制器‑60 R2' })).toEqual(['ICSA-17-045-05']);
+    });
+
+    it('keeps embedded delimiters inside a suggested label and matches capital sharp S', async () => {
+      expect(await ids({ product: 'STRAẞE', vendor: 'Dra\u0308ger' })).toEqual(['ICSA-17-045-05']);
+      const page = await getCsafMirror().search(
+        { product: 'Straße absent', sortBy: 'revised', order: 'desc', limit: 20, offset: 0 },
+        createMockContext(),
+      );
+      expect(page.filterCounts?.[0]?.suggestions).toMatchObject([
+        { label: 'Black Box’s 控制器‑60 R2 | Straße', count: 1 },
+      ]);
+    });
+
+    it('matches a pipe inside one label but never joins adjacent labels into a hit', async () => {
+      expect(await ids({ product: 'R2 | Straße' })).toEqual(['ICSA-17-045-05']);
+      expect(await ids({ vendor: 'Legacy', product: 'HMI-9000' })).toHaveLength(4);
+      expect(await ids({ product: '9000 | Nexus' })).toEqual([]);
+      expect(await ids({ vendor: 'Drager | Legacy' })).toEqual([]);
+    });
+
+    it('matches folded labels without turning punctuation into wildcards', async () => {
+      expect(await ids({ vendor: 'Drager', product: "Black Box's 控制器-60 R2" })).toEqual([
+        'ICSA-17-045-05',
+      ]);
+      expect(await ids({ product: '控制器*60' })).toEqual([]);
+      for (const field of ['vendor', 'product']) {
+        await expect(ids({ [field]: '\u0301\u0302' })).rejects.toMatchObject({
+          data: { reason: 'empty_search_text', field },
+        });
+      }
+    });
+
+    it('indexes family text in raw FTS and folded product search', async () => {
+      const all = ['ICSA-17-045-02', 'ICSA-17-045-03', 'ICSA-17-045-04', 'ICSA-17-045-05'];
+      expect(await ids({ product: 'Nexus Series' })).toEqual(all);
+      expect(await ids({ q: 'Nexus' })).toEqual(all);
+    });
+
+    it('ranks original labels, counting a family once per advisory and respecting other filters', async () => {
+      const suggest = async (vendor?: string) =>
+        (
+          await getCsafMirror().search(
+            {
+              vendor,
+              product: 'Nexus Missing',
+              sortBy: 'revised',
+              order: 'desc',
+              limit: 1,
+              offset: 0,
+            },
+            createMockContext(),
+          )
+        ).filterCounts?.find((c) => c.filter === 'product');
+      expect(await suggest()).toMatchObject({ suggestions: [{ label: 'NÉXUS Series', count: 4 }] });
+      expect(await suggest('Drager')).toMatchObject({
+        suggestions: [{ label: 'NÉXUS Series', count: 1 }],
+        restoredByDropping: 1,
+      });
+      expect(await suggest('absent')).toMatchObject({
+        suggestions: [{ label: 'NÉXUS Series', count: 4 }],
+        restoredByDropping: 0,
+      });
+    });
 
     it.each(['GeutebrÃ¼ck', 'geutebrÃ¼ck', 'GEUTEBRÃ¼CK', 'geutebrã¼ck', 'Geutebr'])(
       'vendor %j matches the label with a stored non-ASCII capital',
@@ -1642,10 +1755,8 @@ WHERE advisoryId = 'ICSA-26-260-08';
       ['vendor', 'Ã'],
       ['product', 'a'],
     ])(
-      '%s past the search-text ceiling fails as search_text_too_long, never as SQLite refusing the pattern (%s)',
+      '%s past the search-text ceiling fails as search_text_too_long (%s)',
       async (field, letter) => {
-        /* SQLite refuses a LIKE or GLOB pattern over 50,000 bytes; a class per
-         * non-ASCII letter reaches that at about 8,300 characters. */
         for (const length of [MAX_SEARCH_TEXT_LENGTH + 1, 50_001]) {
           await expect(ids({ [field]: letter.repeat(length) })).rejects.toMatchObject({
             data: { reason: 'search_text_too_long', field },
@@ -1655,16 +1766,17 @@ WHERE advisoryId = 'ICSA-26-260-08';
       },
     );
 
-    it('the GLOB a vendor needle becomes costs linear time on its worst case, a class for every character', async () => {
+    it('scales linearly when folding vendor text and generating the legacy cursor key', async () => {
       const handle = await getCsafMirror().mirrorInstance.raw();
       const statement = handle.prepare<{ n: number }>(
-        'SELECT COUNT(*) AS n FROM ics_advisories a WHERE LOWER(a.vendorsText) GLOB ?',
+        'SELECT COUNT(*) AS n FROM ics_advisories WHERE instr(vendorsFolded, ?) > 0',
       );
-      /* The statement search() runs for a vendor filter. Past about 8,300 classes
-       * SQLite refuses the pattern, so the sizes stop well short of that. */
       const times = bestMsBySize(
-        (needle) => statement.get(toSubstringGlob(needle)),
-        (length) => 'Ã'.repeat(length / 10),
+        (needle) => {
+          toSubstringGlob(needle);
+          statement.get(labelNeedle(needle, 'vendor'));
+        },
+        (length) => 'Ã'.repeat(length),
       );
       expect(times[80_000] / times[5_000]).toBeLessThan(64);
       expect(times[80_000]).toBeLessThan(200);
@@ -1837,7 +1949,7 @@ WHERE advisoryId = 'ICSA-26-260-08';
       const version = handle
         .prepare<{ version: number }>('SELECT MAX(version) AS version FROM schema_version')
         .get();
-      expect(version?.version).toBe(4);
+      expect(version?.version).toBe(5);
     });
   });
 

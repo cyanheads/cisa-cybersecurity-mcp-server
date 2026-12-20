@@ -7,6 +7,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { decodeCursorJson } from '@/mcp-server/decode-cursor-json.js';
 import { applyReadLimit, READ_INPUT_HARD_CEILING } from '@/mcp-server/read-limits.js';
 import { CalendarDateInputSchema } from '@/mcp-server/schemas/kev-record.js';
 import { renderNotice } from '@/mcp-server/schemas/render-enrichment.js';
@@ -22,15 +23,6 @@ const FeedCursorSchema = z.object({
   feed: z.enum(['advisories', 'alerts', 'ics']),
   guid: z.string().min(1),
 });
-
-/** Decode caller-controlled JSON at the cursor boundary. */
-function parseFeedCursor(cursor: string) {
-  try {
-    return FeedCursorSchema.parse(JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')));
-  } catch {
-    return;
-  }
-}
 
 export const getAlertsTool = tool('cisa_get_alerts', {
   title: 'cisa_get_alerts',
@@ -56,9 +48,9 @@ export const getAlertsTool = tool('cisa_get_alerts', {
       .int()
       .min(1)
       .max(READ_INPUT_HARD_CEILING)
-      .default(UPSTREAM_WINDOW_SIZE)
+      .default(10)
       .describe(
-        'Maximum items to return; values above 30 use 30 when input clamping is enabled. The upstream window contains at most 30 items.',
+        'Return up to 10 items by default. Request 30 for the available window or follow the cursor. Values above 30 use 30 when input clamping is enabled.',
       ),
     cursor: z
       .string()
@@ -206,10 +198,13 @@ export const getAlertsTool = tool('cisa_get_alerts', {
 
   async handler(input, ctx) {
     const limit = applyReadLimit('cisa_get_alerts', input.limit, ctx);
-    const decoded = input.cursor === undefined ? undefined : parseFeedCursor(input.cursor);
-    if (input.cursor !== undefined && decoded?.feed !== input.feed)
-      throw ctx.fail('invalid_cursor', 'The continuation cursor is invalid for this feed.');
-    const anchorGuid = decoded?.guid;
+    let anchorGuid: string | undefined;
+    if (input.cursor) {
+      const decoded = FeedCursorSchema.safeParse(decodeCursorJson(input.cursor));
+      if (!decoded.success || decoded.data.feed !== input.feed)
+        throw ctx.fail('invalid_cursor', 'The continuation cursor is invalid for this feed.');
+      anchorGuid = decoded.data.guid;
+    }
     const window = await getCisaFeeds().window(input.feed, ctx);
     const anchorIndex =
       anchorGuid === undefined ? -1 : window.items.findIndex((item) => item.guid === anchorGuid);

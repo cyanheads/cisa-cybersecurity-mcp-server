@@ -274,6 +274,8 @@ describe('cisa://advisory/{advisoryId} resource', () => {
       'icsa-10-316-01a',
       'ICSA-10-316-01a',
       'icsa-10-316-01A.json',
+      'icsa_10_316_01a.json',
+      'ICSA 10 316 01A',
       ' ICSA-10-316-01A.JSON\t',
     ])('%j resolves to ICSA-10-316-01A through the params schema', async (advisoryId) => {
       const params = advisoryParams.parse({ advisoryId });

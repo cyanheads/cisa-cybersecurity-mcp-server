@@ -23,6 +23,7 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { serviceUnavailable, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { logger, withRetry } from '@cyanheads/mcp-ts-core/utils';
+import { foldLabel, labelNeedle, rankLabels } from '@/services/label-search.js';
 import { assertSearchTextLength } from '@/services/search-text.js';
 import { assertNotHtml, fetchUpstream, readUpstreamText } from '@/services/upstream-http.js';
 import { daysBetween, type RawKevRecord, toKevRecord } from './parse.js';
@@ -363,29 +364,18 @@ export class KevCatalogService {
     snapshot: KevSnapshot,
     asOf: string,
   ): { scope: 'catalog' | 'filtered'; labels: Array<{ label: string; count: number }> } {
-    const wanted = new Set(normalizedTokens(value));
     const others = this.predicates(filters, asOf).filter(([key]) => key !== field);
     const filtered = others.length
       ? snapshot.records.filter((record) => others.every(([, test]) => test(record)))
       : [];
     const scope = filtered.length > 0 ? 'filtered' : 'catalog';
-    if (wanted.size === 0) return { scope, labels: [] };
 
     const counts = new Map<string, number>();
     for (const record of scope === 'filtered' ? filtered : snapshot.records) {
       const label = record[field];
       counts.set(label, (counts.get(label) ?? 0) + 1);
     }
-    const labels = [...counts]
-      .map(([label, count]) => {
-        const tokens = new Set(normalizedTokens(label));
-        const shared = tokens.intersection(wanted).size;
-        return { label, count, shared };
-      })
-      .filter(({ shared }) => shared > 0)
-      .sort(
-        (a, b) => b.shared - a.shared || b.count - a.count || a.label.localeCompare(b.label, 'en'),
-      );
+    const labels = rankLabels(value, counts, normalizedTokens);
     return { scope, labels };
   }
 
@@ -479,15 +469,15 @@ export class KevCatalogService {
     const predicates: FilterPredicate[] = [];
 
     if (vendorProject) {
-      const needle = vendorProject.toLowerCase();
+      const needle = labelNeedle(vendorProject, 'vendorProject');
       predicates.push([
         'vendorProject',
-        (record) => record.vendorProject.toLowerCase().includes(needle),
+        (record) => foldLabel(record.vendorProject).includes(needle),
       ]);
     }
     if (product) {
-      const needle = product.toLowerCase();
-      predicates.push(['product', (record) => record.product.toLowerCase().includes(needle)]);
+      const needle = labelNeedle(product, 'product');
+      predicates.push(['product', (record) => foldLabel(record.product).includes(needle)]);
     }
     if (nameContains) {
       const { tokens } = queryTokens(nameContains);

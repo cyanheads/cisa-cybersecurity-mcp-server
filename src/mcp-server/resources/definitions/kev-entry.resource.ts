@@ -31,7 +31,7 @@ export const kevEntryResource = resource('cisa://kev/{cveId}', {
 
   params: z.object({
     cveId: CveIdInputSchema.describe(
-      'The CVE identifier to look up, e.g. CVE-2025-39964. Case and surrounding whitespace are normalized.',
+      'The CVE identifier to look up, e.g. CVE-2025-39964. Case and surrounding whitespace are normalized. Spaces (%20) or underscores can replace hyphens.',
     ),
   }),
 

@@ -270,6 +270,8 @@ export interface AdvisoryFilterCount {
   filter: AdvisoryFilterKey;
   /** Advisories that fail this filter and pass every other applied one — what dropping it restores. */
   restoredByDropping: number;
+  /** Original labels sharing a whole token, each counted once per advisory. */
+  suggestions?: { label: string; count: number }[];
 }
 
 /** Counts behind the sector and CVSS coverage disclosures. */

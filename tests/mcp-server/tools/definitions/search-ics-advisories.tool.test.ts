@@ -277,6 +277,7 @@ describe('cisa_search_ics_advisories', () => {
   it('accepts generated and padded integer cursors for the same page', async () => {
     await seedMirror();
     const first = await runToolContract(searchIcsAdvisoriesTool, { limit: 1 });
+    expect(await runToolContract(searchIcsAdvisoriesTool, { cursor: '', limit: 1 })).toEqual(first);
     const { cursor } = z.object({ cursor: z.string() }).parse(first.structuredContent);
     const generated = await runToolContract(searchIcsAdvisoriesTool, { cursor, limit: 1 });
     const padded = await runToolContract(searchIcsAdvisoriesTool, {
@@ -313,6 +314,33 @@ describe('cisa_search_ics_advisories', () => {
       });
       expect(contentText(result)).toContain(recovery);
       expect(JSON.stringify(result)).not.toContain(cursor);
+    }
+  });
+
+  it('continues folded labels and old non-ASCII GLOB scopes, preserving raw vendor text', async () => {
+    const another = structuredClone(FULL_ADVISORY);
+    another.document.tracking.id = 'ICSA-26-260-08';
+    await seedMirror([
+      ...BASE_ENTRIES,
+      {
+        name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-260-08.json',
+        data: JSON.stringify(another),
+      },
+    ]);
+    const first = await runToolContract(searchIcsAdvisoriesTool, { vendor: 'Ácme', limit: 1 });
+    const { cursor } = z.object({ cursor: z.string() }).parse(first.structuredContent);
+    const legacy =
+      'eyJvZmZzZXQiOjEsImxpbWl0IjoxLCJzY29wZSI6IjU2MTliN2FhYWQ5MjNkNTVkMWNhMzFkZmJiZDExZTE1OTg3NmZiMjRlZjM2MmQwMDZkZGRlYzI1NzgxMGY5YjMifQ';
+    for (const input of [
+      { cursor: legacy, vendor: 'Ácme' },
+      { cursor, vendor: 'Acme' },
+    ]) {
+      const second = await runToolContract(searchIcsAdvisoriesTool, input);
+      expect(second.structuredContent).toMatchObject({
+        results: [{ advisoryId: 'ICSA-26-260-08', vendors: ['Acme Industries'] }],
+        hasMore: false,
+      });
+      expect(contentText(second)).toContain('Acme Industries');
     }
   });
 
@@ -997,6 +1025,8 @@ UPDATE mirror_meta SET value = '3' WHERE key = 'ingest_content_version';
 
       it.each([
         ['cve', ' cve-2026-12345 ', 'CVE-2026-12345'],
+        ['cve', 'cve_2026_12345', 'CVE-2026-12345'],
+        ['cwe', 'cwe_20', 'CWE-20'],
         ['cve', 'Cve-2014-0002\t', 'CVE-2014-0002'],
         ['cwe', 'cwe-20\n', 'CWE-20'],
         ['cwe', ' Cwe-20 ', 'CWE-20'],
@@ -1014,11 +1044,21 @@ UPDATE mirror_meta SET value = '3' WHERE key = 'ingest_content_version';
         },
       );
 
+      it('preserves an empty result for an absent CWE written with an underscore', async () => {
+        const result = await run({ cwe: 'cwe_79' });
+        expect(result.structuredContent).toMatchObject({
+          appliedFilters: { cwe: 'CWE-79' },
+          results: [],
+          totalCount: 0,
+        });
+        expect(contentText(result)).toContain('cwe=CWE-79');
+      });
+
       it.each([
         ['cve', 'CVE-26'],
-        ['cve', 'cve_2026_12345'],
+        ['cve', 'cve_2026_123'],
         ['cve', '  '],
-        ['cwe', 'cwe_79'],
+        ['cwe', 'cwe__'],
         ['cwe', 'CWE-'],
         ['cwe', '\t'],
       ])('%s %j still fails the pattern as InvalidParams', async (key, value) => {
@@ -1031,6 +1071,42 @@ UPDATE mirror_meta SET value = '3' WHERE key = 'ingest_content_version';
     });
 
     describe('zero-hit notice: a filter that matches nothing on its own', () => {
+      it.each(['vendor', 'product'])(
+        'rejects mark-only %s with field-specific recovery',
+        async (field) => {
+          const result = await runToolContract(searchIcsAdvisoriesTool, {
+            [field]: '\u0301\u0302',
+          });
+          expect(result.structuredContent).toMatchObject({
+            error: {
+              data: {
+                reason: 'empty_search_text',
+                field,
+                recovery: { hint: expect.stringContaining(field) },
+              },
+            },
+          });
+          expect(contentText(result)).toContain('visible characters');
+        },
+      );
+      it('suggests whole-token vendor and product matches with advisory counts on both surfaces', async () => {
+        for (const [input, expected] of [
+          [
+            { vendor: 'Ácme Unknown', product: 'X200' },
+            'Filtered vendor suggestions (advisories per label): "Acme Industries" (1)',
+          ],
+          [
+            { product: 'Widget Unknown' },
+            'Index-wide product suggestions (advisories per label): "Widget Controller X200" (1)',
+          ],
+        ] as const) {
+          const result = await runToolContract(searchIcsAdvisoriesTool, input);
+          expect(result.structuredContent).toMatchObject({
+            notice: expect.stringContaining(expected),
+          });
+          expect(contentText(result)).toContain(expected);
+        }
+      });
       it('vendor: notes vendor names are unnormalized', async () => {
         const ctx = createMockContext({ errors: searchIcsAdvisoriesTool.errors });
         const input = searchIcsAdvisoriesTool.input.parse({ vendor: 'NoSuchVendorXYZ' });
@@ -1195,12 +1271,24 @@ UPDATE mirror_meta SET value = '3' WHERE key = 'ingest_content_version';
         expect(await search.mock.results[0]?.value).not.toHaveProperty('filterCounts');
       });
 
-      it.each(['vendor', 'product'])(
+      it.each(['q', 'vendor', 'product'])(
         '%s past the 512-character ceiling fails as search_text_too_long with its recovery on both surfaces',
         async (field) => {
+          const accepted = await run({ [field]: 'Ã'.repeat(512) });
+          expect(accepted.structuredContent).toMatchObject({ results: [], totalCount: 0 });
           const result = await run({ [field]: 'Ã'.repeat(513) });
           expect(result.isError).toBe(true);
-          expect(JSON.stringify(result.structuredContent)).toContain('search_text_too_long');
+          expect(result.structuredContent).toMatchObject({
+            error: {
+              code: JsonRpcErrorCode.ValidationError,
+              data: {
+                reason: 'search_text_too_long',
+                retryable: false,
+                field,
+                recovery: { hint: expect.stringContaining(`Shorten ${field}`) },
+              },
+            },
+          });
           expect(contentText(result)).toContain(`Shorten ${field} to at most 512 characters`);
         },
       );

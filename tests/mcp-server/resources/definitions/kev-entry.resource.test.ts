@@ -29,7 +29,11 @@ const createMockContext = (uri?: URL) =>
 
 /** Exercise recovery after the resource factory has decorated the JSON-RPC error. */
 async function readKevResource(cveId: string): Promise<unknown> {
-  const handler = createWorkerHandler({ name: 'kev-resource-test', resources: [kevEntryResource] });
+  const handler = createWorkerHandler({
+    name: 'kev-resource-test',
+    resources: [kevEntryResource],
+    decodeResourceParams: true,
+  });
   const uri = `cisa://kev/${cveId}`;
   const protocol = '2026-07-28';
   const request = new Request('http://localhost/mcp', {
@@ -108,6 +112,16 @@ describe('cisa://kev/{cveId} resource', () => {
     const params = kevParams.parse({ cveId: ' cve-2026-00001 ' });
     const result = await kevEntryResource.handler(params, ctx);
     expect(result.inKev).toBe(true);
+  });
+
+  it('decodes a space separator exactly once through resources/read', async () => {
+    await loadCatalog();
+    expect(await readKevResource('CVE%202026%2000001')).toMatchObject({
+      result: { contents: [{ text: expect.stringContaining('CVE-2026-00001') }] },
+    });
+    expect(await readKevResource('CVE%25202026%2000001')).toMatchObject({
+      error: { message: expect.stringContaining('CVE-2021-44228') },
+    });
   });
 
   it('delivers the absence reason, recovery and stale snapshot context through resources/read', async () => {

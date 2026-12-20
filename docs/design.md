@@ -214,6 +214,8 @@ BOD 26-04 supersedes and revokes BOD 22-01 (2021-11-03) and BOD 19-02 (2019-04-2
 
 Five read tools accept positive integer counts up to the advertised hard ceiling of 1,000. `src/mcp-server/read-limits.ts` applies the workload cap before upstream or index work: 200 CVEs for `cisa_check_cve_status`, 50 for `cisa_get_ssvc`, and page sizes of 100, 50, and 30 for `cisa_search_kev`, `cisa_search_ics_advisories`, and `cisa_get_alerts` respectively. `CISA_CLAMP_OVERSIZED_INPUTS=true` is the default. Oversized CVE batches return the normalized remainder as `unprocessedIds` in input order; counts cover processed IDs only. Searches disclose the effective limit and use continuation for remaining matches. Each clamped request writes an info log and increments `mcp.cisa.input.normalized`, labeled by tool and input name.
 
+All three paged tools treat an empty cursor string as an omitted cursor. Whitespace alone is invalid. ID inputs trim surrounding whitespace, normalize case and accept runs of spaces or underscores in place of hyphens before applying the canonical patterns. `decodeResourceParams` decodes resource parameters once, so `%20` works in a resource URI. `productIds` retain exact case-sensitive matching.
+
 With `CISA_CLAMP_OVERSIZED_INPUTS=false`, all five tools instead throw non-retryable `read_limit_exceeded` (`ValidationError`) above their workload cap; resend within the cap. Values above 1,000 fail schema validation in either mode.
 
 All nine input date filters share real-calendar validation with field-specific recovery guidance. Previously accepted impossible YYYY-MM-DD strings (month/day zero, month 13–99, day 32–99, April/June/September/November 31, and February dates beyond the year's leap-day boundary) are rejected before querying. Valid Gregorian dates, including 2000-02-29 and 2024-02-29, omitted filters, and range-order errors retain their behavior. Output date schemas keep their existing pattern.
@@ -251,7 +253,7 @@ Implement first. No service dependency beyond in-process state, no network call,
 
 | Param | Type | Maps to | Notes |
 |:---|:---|:---|:---|
-| `cveIds` | `z.array(CveIdInputSchema).min(1).max(1000)` — `z.string().trim().toUpperCase().regex(/^CVE-[0-9]{4}-[0-9]{4,19}$/)` | local index lookup | Up to 200 processed per call; larger accepted batches return `unprocessedIds` unless clamping is disabled. The schema trims and uppercases before checking the published KEV pattern. |
+| `cveIds` | `z.array(CveIdInputSchema).min(1).max(1000)` | local index lookup | Up to 200 processed per call; larger accepted batches return `unprocessedIds` unless clamping is disabled. The schema normalizes separators, whitespace and case before checking the published KEV pattern. |
 | `detail` | `z.enum(['full','summary']).default('full')` | output projection | `full` is the complete record and the default, byte-identical to the output before the parameter existed. `summary` keeps eleven fields per in-KEV record (Decision 24). Not-in-KEV results, the counts, and the `catalog`/`asOf` enrichment are the same under both. |
 
 **Output**
@@ -304,11 +306,11 @@ unprocessedIds?          # normalized IDs beyond the first 200; resend these
 
 | Param | Type | Notes |
 |:---|:---|:---|
-| `vendorProject` | `z.string().trim().min(2).optional()` | Case-insensitive substring match on CISA's own vendor label. |
-| `product` | `z.string().trim().min(2).optional()` | Case-insensitive substring match on CISA's own product label. |
+| `vendorProject` | `z.string().trim().min(2).optional()` | Folded literal substring match (Decision 36) on CISA's own vendor label. |
+| `product` | `z.string().trim().min(2).optional()` | Folded literal substring match (Decision 36) on CISA's own product label. |
 | `nameContains` | `z.string().min(2).optional()` | Strict token match over `vulnerabilityName` + `shortDescription`: normalize both sides (lowercase; the fifteen Latin-1/Latin Extended-A letters NFKD cannot decompose spelled the CLDR Latin-ASCII way, `ß`→`ss`, `æ`→`ae`, `ø`→`o`, `þ`→`th`, `ł`→`l` and the rest (Decision 35); NFKD with combining marks stripped; every character outside `a-z0-9` becomes a separator), require every query token to appear. A value that leaves no token — punctuation, whitespace, only letters that fold to nothing in `a-z` — throws `empty_search_text` from the service after the length check (Decision 26). When some tokens survive, `queryTokens` also reports each word that lost a letter or digit to the fold (a word in another script, a Latin letter outside the table such as `ƒ`, digits outside 0-9), and the search runs on the survivors with a notice naming what was dropped and what was searched. No fuzzy fallback — an LLM caller does not need typo tolerance, and a wrong record is worse than a miss. |
-| `cwe` | `CweIdInputSchema.optional()` — `z.string().trim().toUpperCase().regex(/^CWE-[0-9]+$/)` | Exact match against any member of `cwes[]`. Case and surrounding whitespace normalize at the schema, so the service compares canonical values. |
-| `cveIdPrefix` | `z.string().trim().toUpperCase().regex(/^CVE-[0-9]{4}$/).optional()` | Year scope, e.g. `CVE-2026`; `cve-2026` is the same filter. |
+| `cwe` | `CweIdInputSchema.optional()` | Exact match against any member of `cwes[]` after ID normalization. |
+| `cveIdPrefix` | `CveIdPrefixInputSchema.optional()` | A year prefix also accepts a trailing separator. `CVE-2026-` and `cve_2026` both select `CVE-2026`. |
 | `dateAddedFrom` / `dateAddedTo` | `CalendarDateInputSchema.optional()` (`z.iso.date()`) | Inclusive, real calendar dates in YYYY-MM-DD. |
 | `dueBefore` / `dueAfter` | `CalendarDateInputSchema.optional()` (`z.iso.date()`) | Inclusive, real calendar dates in YYYY-MM-DD. |
 | `overdue` | `z.boolean().optional()` | `dueDate` strictly before the echoed `asOf` date. |
@@ -359,7 +361,8 @@ Zero-hit notice fragments (Decision 26). On a zero-hit result only, `KevCatalogS
 | `catalog_unavailable` | `ServiceUnavailable` (`retryable: true`) | No snapshot held and the fetch failed | `The KEV catalog snapshot is not loaded yet; retry in a few seconds, or call cisa_list_reference with topic sources to see the current catalog state.` |
 | `invalid_cursor` | `InvalidParams` | Malformed cursor or a scoped cursor for another tool, filter set or sort | Omit the cursor to restart, or resume with the original query. |
 | `invalid_date_range` | `ValidationError` | A `From` bound is later than its `To` bound | `Swap the range bounds so the From date is not later than the To date, then call this tool again.` |
-| `empty_search_text` | `ValidationError` (thrown by `queryTokens`) | `nameContains` holds no letter a-z or digit 0-9 once case, accents, and letters such as `ß` and `ø` are folded and punctuation is removed | `Put at least one word or number in nameContains that uses the letters a-z, accented or not, or the digits 0-9, such as a product or vulnerability term, or omit nameContains to search by the other filters alone.` |
+| `search_text_too_long` | `ValidationError` (non-retryable) | `nameContains` exceeds 512 UTF-16 code units | Shorten the named field. |
+| `empty_search_text` | `ValidationError` | `nameContains` has no usable token or a vendor or product filter is empty after folding | Use a searchable term or omit the filter. |
 
 ---
 
@@ -434,6 +437,7 @@ Miss `guidance`, per outcome:
 
 | reason | code | when | recovery |
 |:---|:---|:---|:---|
+| `catalog_unavailable` | `ServiceUnavailable` (`retryable: true`) | No KEV snapshot is available and the load failed | Retry or check `cisa_list_reference` with `topic: "sources"`. |
 | `enrichment_source_unavailable` | `ServiceUnavailable` (`retryable: true`) | Every processed per-CVE fetch failed, including rejected HTTP responses | `The CISA enrichment source is unreachable; retry in a few minutes, or call cisa_check_cve_status which serves from a cached catalog and needs no network.` |
 
 A partial failure is a result: successful lookups return normally and failed ones report `found: false`, `outcome: 'fetch_failed'`, and safe retry guidance without raw upstream error text. Failures are not cached. Caller cancellation propagates instead of becoming a failed lookup. A batch containing any failed lookup never receives the notice claiming that none carry published SSVC decision points.
@@ -448,12 +452,12 @@ A partial failure is a result: successful lookups return normally and failed one
 
 | Param | Type | Notes |
 |:---|:---|:---|
-| `q` | `z.string().min(2).optional()` | Searches titles, vendors, products, originating vendor bulletin summaries, advisory summaries, vulnerability summary and description notes, and CWE names. FTS5 combines quoted tokens with AND and ignores punctuation-only tokens. A query with no usable token throws `empty_search_text` (Decision 20). CVE and CWE identifiers receive exact-filter guidance. CISA advisory IDs route to `cisa_get_advisory`. |
-| `vendor` | `z.string().trim().min(2).optional()` | Case-insensitive substring over the `vendorsText` column: `LOWER(vendorsText) GLOB ?` with the pattern from `toSubstringGlob`, which lowers A-Z to meet SQLite's ASCII-only `LOWER()` and turns every other cased letter into a class of both forms, so a label with a non-ASCII capital matches as served (Decision 36). `%`, `_`, and `\` are ordinary characters under GLOB and `*`, `?`, `[` are bracketed, so every character matches literally (Decision 21). Capped at 512 characters, `search_text_too_long`. Vendor names are unnormalized upstream — `GE` and `General Electric (GE)` are distinct labels. |
-| `product` | `z.string().trim().min(2).optional()` | Case-insensitive, literally-matched substring over `productsText`, built the same way and under the same cap. |
-| `cve` | `CveIdInputSchema.optional()` | Exact membership in the advisory's CVE set, via an indexed junction table. Case and surrounding whitespace normalize at the schema. |
+| `q` | `z.string().min(2).optional()` | Searches titles, vendors, products, product families, originating vendor bulletin summaries, advisory summaries, vulnerability summary and description notes, and CWE names. FTS5 combines quoted tokens with AND and ignores punctuation-only tokens. A query with no usable token throws `empty_search_text` (Decision 20). CVE and CWE identifiers receive exact-filter guidance. CISA advisory IDs route to `cisa_get_advisory`. |
+| `vendor` | `z.string().trim().min(2).optional()` | Literal substring of `vendorsFolded` (Decision 36). Vendor aliases such as `GE` and `General Electric` remain distinct. |
+| `product` | `z.string().trim().min(2).optional()` | Literal substring of `productsFolded`, including product families. |
+| `cve` | `CveIdInputSchema.optional()` | Exact membership in the advisory's CVE set, via an indexed junction table. The schema normalizes ID separators, case and surrounding whitespace. |
 | `cves` | Array of 1–1,000 CVE IDs, optional | Match any supplied ID in the same junction. A scalar `cve` contributes the first ID in the union. Other filters still AND together. |
-| `cwe` | `CweIdInputSchema.optional()` | Exact membership in `advisory_cwes`, the same schema as `cisa_search_kev`'s `cwe`; case and surrounding whitespace normalize at the schema, and ingest stores the uppercase form. On an index an older ingest built, a `cwe` result is disclosed as possibly incomplete (Decision 19). |
+| `cwe` | `CweIdInputSchema.optional()` | Exact membership in `advisory_cwes`, the same schema as `cisa_search_kev`'s `cwe`; separators, case and surrounding whitespace normalize at the schema, and ingest stores the uppercase form. On an index an older ingest built, a `cwe` result is disclosed as possibly incomplete (Decision 19). |
 | `inKev` | `z.boolean().optional()` | `true` keeps advisories covering at least one CVE in the KEV snapshot, `false` those covering none — evaluated in SQL over full `advisory_cves` membership, so paging and `totalCount` stay correct (Decision 22). |
 | `cvssMin` / `cvssMax` | `z.number().min(0).max(10).optional()` | Against the advisory's computed `maxCvss`. |
 | `severity` | `z.enum(['NONE','LOW','MEDIUM','HIGH','CRITICAL']).optional()` | Band of `maxCvss`. |
@@ -515,7 +519,7 @@ When any document failed to index, the notice limits its claims to indexed advis
 
 | Condition | Fragment |
 |:---|:---|
-| `vendor` matches nothing alone | "vendor=X matches no advisory on its own. Vendor names are the advisory's own labels and are not normalized — the same company appears under several spellings. Try a shorter substring, or search with q instead." |
+| `vendor` or `product` matches nothing alone | Suggest original labels that share a folded word. Count distinct advisories under the other filters first and identify any fallback to the whole index. |
 | `sector` matches nothing alone | "sector=X matches no advisory on its own. Sector coverage begins in 2017, and an advisory with no sector note never matches a sector filter; sectorCoverage gives the count." |
 | `series: 'ICSMA'` matches nothing alone | "ICSMA covers medical devices, and no advisory in the index is in that series. Drop the series filter to include ICSA." |
 | `cve` matches nothing alone | "No ICS advisory covers that CVE; call cisa_check_cve_status to see whether it is in KEV instead." |
@@ -541,7 +545,8 @@ Measured at the 2026-09-24 checkpoint (3,937 advisories), the count query adds t
 | `invalid_date_range` | `ValidationError` | A `From` bound is later than its `To` bound | `Swap the range bounds so the From date is not later than the To date, then call this tool again.` |
 | `relevance_sort_without_query` | `ValidationError` | `sortBy` is `relevance` but `q` was not supplied — there is no bm25 rank to sort by | `Add a q value to sort by relevance, or choose a different sortBy such as revised, published, or maxCvss.` |
 | `invalid_cursor` | `InvalidParams` | Malformed cursor or a scoped cursor for another tool, filter set or sort | Omit the cursor to restart, or resume with the original query. |
-| `empty_search_text` | `ValidationError` (thrown by `toFtsMatch`) | `q` holds no word or number once quotes and punctuation are removed | `Put at least one word or number in q, such as a vendor, product, or title term, or omit q to search by filters alone.` |
+| `search_text_too_long` | `ValidationError` (non-retryable) | `q`, `vendor` or `product` exceeds 512 UTF-16 code units | Shorten the named field. |
+| `empty_search_text` | `ValidationError` | `q` has no usable token or a vendor or product filter is empty after folding | Use a searchable term or omit the filter. |
 | `catalog_unavailable` | `ServiceUnavailable` (`retryable: true`, thrown by the KEV service) | `inKev` is set, no KEV snapshot is held, and the fetch from cisa.gov failed | `The KEV catalog snapshot is not loaded yet; retry in a few seconds, drop inKev to search without it, or call cisa_list_reference with topic sources to see the catalog state.` |
 
 ---
@@ -554,11 +559,11 @@ Measured at the 2026-09-24 checkpoint (3,937 advisories), the count query adds t
 
 | Param | Type | Notes |
 |:---|:---|:---|
-| `advisoryId` | `AdvisoryIdInputSchema` — `z.string().overwrite(normalizeAdvisoryId).regex(/^ICS(A\|MA)-\d{2}-\d{3}-\d{2}(?:[A-Z]\|-\d+)?$/)` | **The suffix arm covers both real forms.** 120 advisories carry a letter suffix (`A`–`F` observed) and one carries a numeric suffix (`ICSA-16-231-01-0`). `normalizeAdvisoryId` trims, strips a trailing `.json`, and uppercases before the flag-free canonical pattern is checked, so every spelling the lowercase filename or a stray extension produces still resolves (Decision 11). |
+| `advisoryId` | `AdvisoryIdInputSchema` | Accepts a single revision letter or a numeric suffix such as `ICSA-16-231-01-0`. The input schema normalizes separators after `normalizeAdvisoryId` trims, strips a trailing `.json` and uppercases the ID. The advertised pattern stays canonical (Decision 11). |
 | `sections` | `z.array(z.enum(['advisory','summary','notes','products','vulnerabilities','revisionHistory','references','acknowledgments'])).optional()` | Without selectors, an omitted or empty list requests the whole document or its outline. With selectors it requests their target sections. |
 | `cves` | `z.array(CveIdInputSchema).optional()` | Narrows `vulnerabilities` to the entries carrying these CVEs, in document order (Decision 23). Alone it selects `vulnerabilities`; with `sections`, the list must include it or the handler throws `cves_need_vulnerabilities_section`. An ID the advisory does not cover throws `unknown_cve` naming it. Case and whitespace normalize as in `cisa_check_cve_status`; duplicates collapse; an empty array behaves as omitted, like an empty `sections`. |
 | `productIds` | `z.array(z.string().trim().min(1)).optional()` | Exact, case-sensitive IDs. Validate every ID before intersecting with the query. Duplicate inputs collapse and an empty list has no effect. |
-| `productQuery` | `z.string().trim().min(2).optional()` | Literal case-insensitive substring of a product name, a full definition name or a string value at any depth in parsed `identificationHelper`. Keys and JSON syntax do not participate. |
+| `productQuery` | `z.string().trim().min(2).optional()` | Folded literal substring of a product name or family, a full definition name or a string value at any depth in parsed `identificationHelper`. Keys and JSON syntax do not participate. |
 
 Either product selector implies `products`. Adding `cves` also selects `vulnerabilities`. Explicit nonempty `sections` must include every implied section. Results follow document order and omit empty vendor and product groups. Selecting a relationship preserves its component references without expanding them.
 
@@ -645,6 +650,7 @@ The `products` arm stores every product definition, so retrieval selection never
 | `cves_need_vulnerabilities_section` | `ValidationError` | Nonempty `cves` with explicit sections missing vulnerabilities | Include `vulnerabilities` or omit `sections` to select all implied sections. |
 | `unknown_cve` | `ValidationError` | An ID falls outside the advisory's CVE list | Read the advisory without selectors or sections to see its CVE list. Use `cisa_search_ics_advisories` to find another advisory by CVE. |
 | `product_ids_need_products_section` | `ValidationError` | Nonempty `productIds` with explicit sections missing products | Include `products` and any other required sections or omit `sections`. |
+| `empty_search_text` | `ValidationError` | `productQuery` is empty after folding | Supply a visible label or omit `productQuery`. |
 | `product_query_needs_products_section` | `ValidationError` | `productQuery` with explicit sections missing products | Include `products` and any other required sections or omit `sections`. |
 | `unknown_product_id` | `ValidationError` | An exact ID has no stored definition in this advisory | Check the ID's case or read `products` without product or CVE filters. |
 | `no_matching_product` | `ValidationError` | No stored definition matches the query and any supplied exact IDs | Broaden the query or inspect the unfiltered definitions. |
@@ -665,7 +671,7 @@ A successful tool or resource read includes `siblingIds` when the index holds ot
 |:---|:---|:---|
 | `feed` | `z.enum(['advisories','alerts','ics']).default('advisories')` | `advisories` → `all.xml`, `alerts` → `alerts.xml`, `ics` → `ics-advisories.xml`. |
 | `detail` | `z.enum(['summary','full']).default('summary')` | Full detail expands capped descriptions without an advisory ID. |
-| `limit` | `z.number().int().min(1).max(1000).default(30)` | Effective page size at most 30 under shared read limits. |
+| `limit` | `z.number().int().min(1).max(1000).default(10)` | Effective page size at most 30 under shared read limits. |
 | `cursor` | `z.string().optional()` | Opaque feed-and-GUID continuation from the previous page. The current request's limit applies. |
 | `since` | `CalendarDateInputSchema.optional()` (`z.iso.date()`) | Real calendar date in YYYY-MM-DD; filters *within* the fetched window. It cannot reach back beyond it. |
 
@@ -739,7 +745,7 @@ All four are init/accessor: constructed in `createApp({ setup })`, reached at re
 | Upstream-supplied paths | A `changes.csv` row or archive entry becomes a fetch URL and a published `csafUrl` only when its path matches `isCsafSourcePath` (`^\d{4}/[A-Za-z0-9][A-Za-z0-9._-]*\.json$`); anything else is dropped. An advisory's own `self` reference is preferred over the composed cisa.gov URL only when it is `https` on a `cisa.gov` host. |
 | Timeouts | `fetchUpstream` in `src/services/upstream-http.ts`, default 30 s, `CISA_HTTP_TIMEOUT_MS` overridable. Every fetch forwards `ctx.signal`. |
 | Body ceilings | `readUpstreamText` counts decompressed bytes and throws `serviceUnavailable` `{ reason: 'upstream_body_too_large' }` past the ceiling: KEV 64 MiB, `changes.csv` 16 MiB, one CSAF document 16 MiB, Vulnrichment 16 MiB, an RSS feed 32 MiB. A tar entry whose header declares more than 64 MiB is refused before any buffering read; non-matching entries are discarded in 64 KiB chunks. |
-| Caller text ceilings | `q`, `nameContains`, `vendor`, and `product` are capped at 512 characters (`assertSearchTextLength`, a `ValidationError` with reason `search_text_too_long`) before they reach FTS5, the per-record tokenizer, or a `GLOB` pattern. The `vendor`/`product` cap is not about cost — a longer needle only makes the comparison cheaper — but about SQLite, which refuses a `LIKE` or `GLOB` pattern over 50,000 bytes with a raw `SqliteError`; a class per non-ASCII letter reaches that at about 8,300 characters (Decision 36). |
+| Caller text ceilings | `assertSearchTextLength` rejects KEV `nameContains` and ICS `q`, `vendor` and `product` over 512 UTF-16 code units with `search_text_too_long`. The check precedes tokenization or folding. |
 | Upstream-shape tolerance | A KEV record is admitted only when its `cveID`, `dateAdded`, and `dueDate` match the advertised shapes, and its `cwes` are filtered to `^CWE-[0-9]+$`; a feed link yields an `advisoryId` only when the slug matches `ADVISORY_ID_PATTERN`. One malformed upstream record drops that record, never the whole page. |
 
 ### API efficiency
@@ -774,10 +780,11 @@ Held per refresh: the parsed records, the raw envelope metadata (`catalogVersion
   path: config.csafMirrorPath,
   table: 'ics_advisories',
   primaryKey: 'advisoryId',
-  version: 4,              // must cover the highest migration's version
+  version: 5,              // must cover the highest migration's version
   columns: {
     advisoryId: 'TEXT', series: 'TEXT', title: 'TEXT',
     vendorsText: 'TEXT', productsText: 'TEXT',
+    vendorsFolded: 'TEXT', productsFolded: 'TEXT', labelLists: 'TEXT',
     vendorAdvisoriesText: 'TEXT', vendorAdvisories: 'TEXT',
     narrativeText: 'TEXT',
     vendorCount: 'INTEGER', productCount: 'INTEGER',
@@ -807,6 +814,10 @@ The same `mirror_meta` table also holds `sync_lease`, `failed_document_count`, a
 Migration 3 adds the vendor advisory projection and summary text to existing stores, then recreates the FTS table and synchronization triggers and rebuilds the FTS index. Ingest content version 4 supplies the new fields on unchanged rows via the archive re-ingest. An existing index stays readable while it re-ingests. CWE coverage needs ingest content version 1, so an index already at that version or higher can answer CWE searches during this upgrade.
 
 Migration 4 builds `narrativeText` from the normalized documents already in the database. The backfill and FTS rebuild commit together. New and revised rows use the same projection. This preserves matches in the four existing columns and makes the narrative searchable without an archive download.
+
+Migration 5 derives folded label columns and family-inclusive `productsText` from the same documents and rebuilds FTS. New and revised rows use the same projection. Family terms can change full-text hits and relevance order. No archive re-ingest is required.
+
+Each folded column has a covering index so a substring scan can collect row IDs without reading the stored advisory bodies. Suggestions read original vendor and product names from the JSON arrays in `labelLists`. Splitting search text would corrupt labels that contain the separator.
 
 `document` holds the normalized advisory JSON rather than the raw CSAF: the flattening, sector extraction, and CVSS computation run once at ingest, not per read. It also means `cisa_get_advisory`'s section outline measures what it actually returns.
 
@@ -952,7 +963,7 @@ A KEV-consuming response carries `kevFreshness` for the snapshot it used. `lastA
 The repository is ~343 MB against a corpus this server touches tens of records from per session — three orders of magnitude of cost for no gain. Path shape verified: `{YYYY}/{block}/{CVE-ID}.json` on branch **`develop`** (`main` 404s), where `block` is the CVE numeric part with its last three characters replaced by `xxx`. Normalized results cache under `ctx.state` at `ssvc/<CVE-ID>` for 6 h, best-effort in both directions so correctness never depends on the cache. A 404 caches as a negative for 1 h rather than indefinitely, because CISA enriches continuously. A miss is `{ found: false, guidance }` — a result the agent reasons about, not a throw — with distinct guidance for a 404, a record with no CISA-ADP container, and a CISA-ADP container carrying no SSVC metric.
 
 **5. RSS feeds are polled unconditionally on a 15-minute timer, because no conditional-GET mechanism exists.**
-The feeds serve no `etag` and no `last-modified`, and set `cache-control: private, no-cache, must-revalidate`, so there is nothing to make a request conditional on. A 15-min shared TTL limits refreshes across callers. Feed-and-GUID cursors resume within the available current or cached window, with up to 30 items per call. A missing anchor produces restart guidance. `windowCaveat` states these limits and routes ICS history to `cisa_search_ics_advisories`; `since` filters only within the available window.
+The feeds serve no `etag` and no `last-modified`, and set `cache-control: private, no-cache, must-revalidate`, so there is nothing to make a request conditional on. A 15-min shared TTL limits refreshes across callers. Feed-and-GUID cursors resume within the available current or cached window, with 10 items by default to keep a first read small. An explicit `limit: 30` requests the whole window. A missing anchor produces restart guidance. `windowCaveat` states these limits and routes ICS history to `cisa_search_ics_advisories`; `since` filters only within the available window.
 
 Every feed result reports the successful fetch timestamp (`fetchedAt`) and whether refresh failed (`stale`). Failed refreshes preserve cached items with safe retry guidance on both surfaces; stale filtered emptiness cannot confirm current absence. All fetch attempts, response reads, and retry backoff share a 45-second deadline, leaving time below the default 60-second MCP timeout to deliver fallback or the declared cold `feed_unavailable` error. Caller cancellation propagates rather than becoming fallback success; returned freshness wrappers never mutate a previous response.
 
@@ -1002,7 +1013,7 @@ An earlier draft of this design had the resource always return `cisa_get_advisor
 Dropping the `MATCH` clause for a whitespace or bare-quote `q` answered the whole corpus under a filter the caller believed applied, and a punctuation token inside an AND chain (`siemens --`) became an empty FTS5 phrase that matched nothing. `toFtsMatch` now keeps only tokens with a letter, digit, or private-use character — the categories the `unicode61` tokenizer indexes by default (its Unicode 6.1 tables differ only on characters assigned or recategorized since, none of which appear in the index's vocabulary) — and throws `empty_search_text` when none remain. The throw is service-side rather than a schema refine, because a schema rejection surfaces as `-32602` before the handler and loses the recovery hint.
 
 **21. Every caller-supplied pattern matches literally.**
-The resource's advisory-ID completion prefix escapes `\`, `%`, and `_` and runs under `LIKE … ESCAPE '\'`, and `vendor` and `product` match through `GLOB` (Decision 36), where `%`, `_`, and `\` are ordinary characters and `*`, `?`, `[` are bracketed — so `Siem_ns` does not match Siemens and `OpenPLC_V3` still matches its literal underscore. The one remaining `LIKE` in the service (`maxCvssVersion LIKE '2%'`) is a constant. FTS5 input is neutralized by quoting (Decision 20), and `cisa_search_kev`'s substring filters are plain `includes()` with no pattern syntax.
+The resource's advisory-ID completion prefix escapes `\`, `%`, and `_` and runs under `LIKE … ESCAPE '\'`. Vendor and product filters use literal substring matching (Decision 36), so `Siem_ns` does not match Siemens and `OpenPLC_V3` still matches its literal underscore. The one remaining `LIKE` in the service (`maxCvssVersion LIKE '2%'`) is a constant. FTS5 input is neutralized by quoting (Decision 20), and `cisa_search_kev`'s substring filters are plain `includes()` with no pattern syntax.
 
 **22. KEV membership joins the in-memory snapshot to `advisory_cves`; it is required only when the caller asks for it.**
 `inKev` binds the snapshot's ~1.7k CVE IDs as a single JSON array through `json_each(?)`: measured on the full index, 1.1 ms for the count against 1.4 ms with 1,717 bound parameters and 1.9 ms with a temp table per call, and it has no bound-variable ceiling or connection-scoped state. `kevCves` reuses the full CVE rows the page's 20-CVE preview is already cut from, so it adds no query — 0.04 ms on the heaviest possible page (4,875 membership rows) and 682 bytes of `structuredContent` / 1,646 of `content[]` on a blank 50-result page. Availability is split: `inKev` awaits the snapshot and fails retryably (`catalog_unavailable`), while an unrelated search reads only a snapshot already in memory and, without one, omits `kevCves` with a notice. Awaiting the snapshot there would put a KEV outage — up to a retried 30 s timeout — in front of every advisory search. Rejected: mirroring KEV into the SQLite index, which would add a second refresh path for data the process already holds.
@@ -1046,16 +1057,10 @@ Tool/field schemas are built before the index can seed, and static reference top
 **35. `nameContains` spells the fifteen Latin letters NFKD cannot decompose the CLDR Latin-ASCII way, on both sides.**
 NFKD leaves `ß æ ð ø þ đ ħ ı ĸ ł ŀ ŉ ŋ œ ŧ` (U+00C0–U+017F) outside a-z, so the `[^a-z0-9]` sweep turned each one into a separator. The fragments on either side then matched as substrings: `Straße` searched `stra e` and returned 88 entries through "administrator", and `Ærø` searched `r` and returned the whole catalog. `normalizeText` now replaces them after lowercasing and before NFKD, which would otherwise split `ŀ` and `ŉ`. The spellings are CLDR's `ß`→`ss`, `æ`→`ae`, `þ`→`th`, `œ`→`oe`, and so on, with one exception: `ŉ` becomes `n` rather than `'n`, because the apostrophe would split the word. Capitals, `ẞ` included, reach the table lowercased. Record text passes through the same function, so matching stays symmetric. `queryTokens` checks for dropped letters after the same fold, so `Straße` and `Øre` are no longer reported as dropped, while `漏洞` and a Latin letter outside the table such as `ƒ` still are. Plain ASCII and NFKD-decomposable queries return byte-identical results on catalog `2026.09.24`, and no KEV record at that version contains one of the fifteen letters. The table stops at Latin Extended-A: 791 of 1,453 Latin-script letters have no a-z fold, mostly IPA and later extensions, and the dropped-word notice covers those. Rejected: dropping one-character tokens. The widening came from multi-letter fragments, and a caller's `7` or `x` is a real token. ICS `q` needs no fold: FTS5 `unicode61` keeps these letters inside a token on both drivers.
 
-**36. `vendor` and `product` fold case the same way on both sides, through `GLOB`, under the 512-character ceiling.**
-The filters compared SQLite's `LOWER(column)`, which folds A-Z only, against a needle lowercased in JavaScript, so a stored non-ASCII capital never matched. At the 2026-09-24 checkpoint that hit five labels, all double-encoded upstream (`GeutebrÃ¼ck` 6 advisories, `LeÃ£o` 10, `WeidmÃ¼ller`, `YhtymÃ¤`, `nÂ°`), and a label copied from a result matched nothing. `toSubstringGlob` builds a `GLOB` pattern against `LOWER(column)`:
-- A-Z is lowered to meet `LOWER()`.
-- Every other letter with a single-character case pair becomes a class of both forms (`Ã` → `[Ãã]`).
-- `*`, `?`, and `[` become one-character classes.
-- `%`, `_`, and `\` need no escaping, because GLOB has no wildcard or escape character for them.
+**36. Match vendor and product labels with the same Unicode rules on both sides.**
 
-`GeutebrÃ¼ck`, `geutebrÃ¼ck`, and `geutebrã¼ck` all return the 6. `WEIDMÜLLER` still matches a stored `ü`, and `Siem_ns` and `S%s` still return 0. The scan costs the same as the `LIKE` it replaces. SQLite refuses a `LIKE` or `GLOB` pattern over 50,000 bytes with a raw `SqliteError`. The old `LIKE` reached that limit at 50,000 ASCII characters, and a class per letter reaches it at about 8,300, so both filters now take the shared `assertSearchTextLength` ceiling and fail as `search_text_too_long`. Rejected:
-- A stored case-folded column: it needs a migration and a content-version bump, which means a full re-ingest on every install for five labels.
-- Folding only the needle to ASCII: it regresses an uppercase-typed `Ü` against a stored `ü`.
-- A custom SQLite function: the framework's `SqliteHandle` has no registration hook.
+KEV labels, ICS labels and advisory product selection use `foldLabel` for case, compatibility decomposition (NFKD), combining marks, dashes, curly quotes and space separators. A query that folds to blank fails with `empty_search_text` because an empty substring would match everything. Display and suggestions retain source spellings.
+
+SQLite `instr` compares the folded vendor and product columns literally. Computing them on write keeps Unicode work off the per-row search path. A combining mark separates folded labels because folding removes every such mark from the query. A literal pipe can match within one label but cannot join two labels into a hit. Raw product names and families remain available to FTS5. The KEV `nameContains` and ICS `q` tokenizers are separate. Search cursors bind to folded filters and still accept the previous key for the same query.
 
 Repairing the upstream mojibake, so that `Geutebrück` matches, is not attempted.

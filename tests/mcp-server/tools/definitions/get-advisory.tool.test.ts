@@ -431,6 +431,59 @@ describe('cisa_get_advisory', () => {
     expect(row).not.toHaveProperty('references');
   });
 
+  it('selects folded family names, intersects exact IDs and rejects a mark-only productQuery', async () => {
+    const advisoryId = 'ICSA-26-260-07';
+    const [vendor] = FULL_ADVISORY.product_tree.branches;
+    const raw = {
+      ...FULL_ADVISORY,
+      product_tree: {
+        branches: [
+          {
+            ...vendor,
+            branches: [
+              { category: 'product_family', name: 'NÉXUS Series', branches: vendor?.branches },
+            ],
+          },
+        ],
+      },
+    };
+    await seedMirror([
+      {
+        name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-260-07.json',
+        data: JSON.stringify(raw),
+      },
+    ]);
+    const result = await runToolContract(getAdvisoryTool, {
+      advisoryId,
+      productQuery: 'nexus series',
+      productIds: ['CSAFPID-0002'],
+    });
+    expect(result.structuredContent).toMatchObject({
+      products: {
+        shownProducts: 1,
+        vendors: [
+          { products: [{ family: 'NÉXUS Series', versions: [{ productId: 'CSAFPID-0002' }] }] },
+        ],
+      },
+    });
+    expect(contentText(result)).toContain('NÉXUS Series');
+    expect(contentText(result)).not.toContain('CSAFPID-0001');
+    const error = await runToolContract(getAdvisoryTool, {
+      advisoryId,
+      productQuery: '\u0301\u0302',
+    });
+    expect(error.structuredContent).toMatchObject({
+      error: {
+        data: {
+          reason: 'empty_search_text',
+          field: 'productQuery',
+          recovery: { hint: expect.stringContaining('productQuery') },
+        },
+      },
+    });
+    expect(contentText(error)).toContain('visible characters');
+  });
+
   it('matches literal product names, full names and nested helper strings without matching JSON syntax', async () => {
     const advisoryId = 'ICSA-26-260-07';
     const raw = {
@@ -446,6 +499,7 @@ describe('cisa_get_advisory', () => {
               hashes: [
                 {
                   filename: 'image.bin',
+                  extra: { model: 'EME111A‑60-R2' },
                   file_hashes: [{ algorithm: 'SHA-256', value: 'ff[*]aa' }],
                 },
               ],
@@ -466,6 +520,7 @@ describe('cisa_get_advisory', () => {
       '  [*] ',
       'sha-256',
       'IMAGE.BIN',
+      'EME111A-60-R2',
       'Ab-22',
       'example.org',
       'urn:widget',

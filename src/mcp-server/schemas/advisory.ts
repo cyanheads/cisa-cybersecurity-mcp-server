@@ -12,6 +12,7 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { escapeMarkdownInline, OUTLINE_VARIANT } from '@cyanheads/mcp-ts-core/utils';
+import { normalizeIdSeparators } from '@/mcp-server/schemas/normalize-id-separators.js';
 import { renderUrl } from '@/mcp-server/schemas/render-url.js';
 import {
   ADVISORY_ID_PATTERN,
@@ -30,7 +31,8 @@ import type { NormalizedAdvisory, VendorAdvisorySchema } from '@/services/csaf-m
 export const AdvisoryIdInputSchema = z
   .string()
   .overwrite(normalizeAdvisoryId)
-  .regex(ADVISORY_ID_PATTERN);
+  .overwrite(normalizeIdSeparators)
+  .regex(ADVISORY_ID_PATTERN, 'Expected an advisory ID like ICSA-26-260-07 or ICSMA-19-253-02.');
 
 /** The addressable sections of an advisory, largest-first in the outline. */
 export const ADVISORY_SECTIONS = [

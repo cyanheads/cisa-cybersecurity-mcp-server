@@ -140,6 +140,29 @@ describe('cisa_get_ssvc', () => {
     resetServerConfig();
   });
 
+  it('offers source status on both surfaces when a cold KEV load fails', async () => {
+    const http = createFetchMock([
+      { match: KEV_FEED_URL, respond: new Response(null, { status: 403 }) },
+    ]);
+    http.install();
+    try {
+      const result = await runToolContract(getSsvcTool, { cveIds: ['CVE-2021-44228'] });
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'catalog_unavailable',
+            retryable: true,
+            recovery: { hint: expect.stringContaining('cisa_list_reference with topic sources') },
+          },
+        },
+      });
+      expect(contentText(result)).toContain('cisa_list_reference with topic sources');
+      expect(http.calls).toHaveLength(1);
+    } finally {
+      http.restore();
+    }
+  });
+
   it('rejects oversized batches before any upstream work when normalization is disabled', async () => {
     vi.stubEnv('CISA_CLAMP_OVERSIZED_INPUTS', 'false');
     resetServerConfig();

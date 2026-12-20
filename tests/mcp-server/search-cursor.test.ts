@@ -39,6 +39,21 @@ describe('searchCursor', () => {
       Number.MAX_SAFE_INTEGER,
     );
     expect(scope.offset(undefined, rejectCursor)).toBe(0);
+    expect(scope.offset('', rejectCursor)).toBe(0);
+  });
+
+  it('accepts a pre-folding scope only for the original filters', () => {
+    // Captured from 0.6.2 for vendorProject=systèmes and ransomware=false.
+    const old =
+      'eyJvZmZzZXQiOjE3LCJsaW1pdCI6NSwic2NvcGUiOiIyOGZhMTdiMWQ3YTQwMGY3NzJiODBjNzQ3MWIwYjhjZjNjZWYwOTVmZmYyNzMyYzRkMTBlN2M2MGJjNzVjMmRhIn0';
+    const cursor = (ransomware: boolean) =>
+      searchCursor(
+        'cisa_search_kev',
+        { vendorProject: 'systemes', ransomware },
+        { vendorProject: 'systèmes' },
+      );
+    expect(cursor(false).offset(old, rejectCursor)).toBe(17);
+    expect(() => cursor(true).offset(old, rejectCursor)).toThrow('invalid_cursor');
   });
 
   it.each([null, {}, [], 42, '', '0'.repeat(63), 'X'.repeat(64)])(
@@ -51,7 +66,7 @@ describe('searchCursor', () => {
   );
 
   it.each([
-    '',
+    ' ',
     'invalid',
     encode({ offset: -1, limit: 5 }),
     encode({ offset: Number.MAX_SAFE_INTEGER + 1, limit: 5 }),

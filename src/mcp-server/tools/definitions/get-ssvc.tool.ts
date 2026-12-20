@@ -45,7 +45,7 @@ export const getSsvcTool = tool('cisa_get_ssvc', {
     cveIds: z
       .array(
         CveIdInputSchema.describe(
-          'One CVE identifier, e.g. CVE-2025-39964. Case and surrounding whitespace are normalized.',
+          'One CVE identifier, e.g. CVE-2025-39964. Ignores case and surrounding whitespace. Spaces or underscores can replace hyphens.',
         ),
       )
       .min(1)
@@ -63,7 +63,7 @@ export const getSsvcTool = tool('cisa_get_ssvc', {
 
   output: z.object({
     unprocessedIds: z
-      .array(CveIdInputSchema)
+      .array(z.string().regex(CVE_ID_REGEX))
       .optional()
       .describe('Normalized CVE IDs not processed; send these in a follow-up call.'),
     results: z
@@ -255,6 +255,15 @@ export const getSsvcTool = tool('cisa_get_ssvc', {
       retryable: false,
       thrownBy: 'service',
       recovery: `Send at most ${READ_INPUT_LIMITS.cisa_get_ssvc.cap} CVE IDs per call.`,
+    },
+    {
+      reason: 'catalog_unavailable',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'No KEV catalog snapshot is held and the fetch from cisa.gov failed.',
+      retryable: true,
+      thrownBy: 'service',
+      recovery:
+        'Retry in a few seconds or call cisa_list_reference with topic sources to check the KEV catalog state.',
     },
     {
       reason: 'enrichment_source_unavailable',

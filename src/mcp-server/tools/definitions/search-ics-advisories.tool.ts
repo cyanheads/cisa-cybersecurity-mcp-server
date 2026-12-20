@@ -51,6 +51,8 @@ import {
   VendorAdvisorySchema,
 } from '@/services/csaf-mirror/types.js';
 import { getKevCatalog } from '@/services/kev-catalog/kev-catalog-service.js';
+import { labelNeedle } from '@/services/label-search.js';
+import { assertSearchTextLength } from '@/services/search-text.js';
 
 const MAX_PAGE_SIZE = READ_INPUT_LIMITS.cisa_search_ics_advisories.cap;
 
@@ -74,7 +76,7 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
       .min(2)
       .optional()
       .describe(
-        'Case-insensitive literal substring of a vendor label. Surrounding whitespace is trimmed before the two-character minimum. Vendor names are unnormalized upstream — the same company can appear under several spellings.',
+        'Literal substring of a vendor label. Matching folds case, accents, Unicode compatibility forms, dashes, curly quotes and spaces. Requires two characters after trimming. The same company can appear under several spellings.',
       ),
     product: z
       .string()
@@ -82,10 +84,10 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
       .min(2)
       .optional()
       .describe(
-        'Case-insensitive literal substring of a product name. Surrounding whitespace is trimmed before the two-character minimum.',
+        'Literal substring of a product name, family or full definition name. Matching folds case, accents, Unicode compatibility forms, dashes, curly quotes and spaces. Requires two characters after trimming.',
       ),
     cve: CveIdInputSchema.optional().describe(
-      'Exact CVE membership, e.g. CVE-2021-44228. Case and surrounding whitespace are normalized. When cves is also supplied, include this CVE as the first member of the combined filter.',
+      'Exact CVE membership, e.g. CVE-2021-44228. Ignores case and surrounding whitespace. Spaces or underscores can replace hyphens. When cves is also supplied, this CVE comes first in the combined filter.',
     ),
     cves: z
       .array(CveIdInputSchema.describe('One CVE identifier.'))
@@ -93,10 +95,10 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
       .max(1000)
       .optional()
       .describe(
-        'Exact membership in any of these CVEs, or the scalar cve if also supplied. Case and surrounding whitespace are normalized and duplicate IDs are removed. Other filters still AND together.',
+        'Match any of these CVEs or the scalar cve if supplied. Ignores case and surrounding whitespace. Spaces or underscores can replace hyphens. Duplicate IDs are removed. Other filters still AND together.',
       ),
     cwe: CweIdInputSchema.optional().describe(
-      'Exact CWE identifier, e.g. CWE-787, matched against every vulnerability entry in the advisory. Case and surrounding whitespace are normalized. A parent class does not match its children.',
+      'Exact CWE identifier, e.g. CWE-787, matched against every vulnerability entry in the advisory. Ignores case and surrounding whitespace. Spaces or underscores can replace the hyphen. A parent class does not match its children.',
     ),
     inKev: z
       .boolean()
@@ -374,11 +376,19 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
         'Add a q value to sort by relevance, or choose a different sortBy such as revised, published, or maxCvss.',
     },
     {
+      reason: 'search_text_too_long',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'q, vendor or product exceeds the search text limit.',
+      retryable: false,
+      thrownBy: 'service',
+      recovery: 'Shorten the specified search field to the terms you want to match and try again.',
+    },
+    {
       reason: 'empty_search_text',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'q contains no word or number once quotes and punctuation are removed, so there is nothing to search for.',
+      when: 'q contains no word or number, or vendor or product is empty after folding.',
       recovery:
-        'Put at least one word or number in q, such as a vendor, product, or title term, or omit q to search by filters alone.',
+        'Use a word or number in q or visible characters in vendor or product. Omit the empty filter to search without it.',
       thrownBy: 'service',
     },
     {
@@ -445,14 +455,24 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
       order: input.order,
     };
     const requested = requestedAdvisoryCves(query);
-    const pagination = searchCursor('cisa_search_ics_advisories', {
-      ...query,
-      cve: undefined,
-      cves: requested.length ? [...requested].sort() : undefined,
-      q: query.q === undefined ? undefined : toFtsMatch(query.q),
-      vendor: query.vendor === undefined ? undefined : toSubstringGlob(query.vendor),
-      product: query.product === undefined ? undefined : toSubstringGlob(query.product),
-    });
+    if (query.vendor) assertSearchTextLength(query.vendor, 'vendor');
+    if (query.product) assertSearchTextLength(query.product, 'product');
+    const pagination = searchCursor(
+      'cisa_search_ics_advisories',
+      {
+        ...query,
+        cve: undefined,
+        cves: requested.length ? [...requested].sort() : undefined,
+        q: query.q === undefined ? undefined : toFtsMatch(query.q),
+        // An array distinguishes literal text like "*acme*" from an old GLOB key.
+        vendor: query.vendor === undefined ? undefined : [labelNeedle(query.vendor, 'vendor')],
+        product: query.product === undefined ? undefined : [labelNeedle(query.product, 'product')],
+      },
+      {
+        vendor: query.vendor === undefined ? undefined : toSubstringGlob(query.vendor),
+        product: query.product === undefined ? undefined : toSubstringGlob(query.product),
+      },
+    );
     const offset = pagination.offset(input.cursor, () => {
       throw ctx.fail('invalid_cursor', 'The pagination cursor is invalid for this search.');
     });
@@ -742,6 +762,16 @@ function zeroHitNotice(
   if (plain.length > 0) {
     fragments.push(
       `${plain.join(', ')} ${plain.length === 1 ? 'matches' : 'each match'} no ${scope}advisory ${plain.length === 1 ? 'on its own — relax or drop it.' : 'on their own — relax or drop them.'}`,
+    );
+  }
+  for (const { filter, suggestions, restoredByDropping } of unmatched) {
+    if (!suggestions?.length) continue;
+    const scope = allCounts.length > 1 && restoredByDropping > 0 ? 'Filtered' : 'Index-wide';
+    const labels = suggestions
+      .map(({ label, count }) => `${JSON.stringify(label)} (${count})`)
+      .join(', ');
+    fragments.push(
+      `${scope} ${filter} suggestions (${partial ? 'indexed ' : ''}advisories per label): ${labels}.`,
     );
   }
   if (cweWithheld || qMayBeIncomplete) return fragments.join(' ');

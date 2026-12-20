@@ -40,7 +40,7 @@ export const icsAdvisoryResource = resource('cisa://advisory/{advisoryId}', {
 
   params: z.object({
     advisoryId: AdvisoryIdInputSchema.describe(
-      'The advisory identifier, e.g. ICSA-26-260-07. Case, surrounding whitespace, and a trailing .json are normalized.',
+      'The advisory identifier, e.g. ICSA-26-260-07. Case, surrounding whitespace, and a trailing .json are normalized. Spaces (%20) or underscores can replace hyphens.',
     ),
   }),
 

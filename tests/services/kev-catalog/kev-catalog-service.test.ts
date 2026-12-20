@@ -52,6 +52,44 @@ describe('KevCatalogService', () => {
     expect(getKevCatalog().asOf()).toBe('2026-09-10');
   });
 
+  it('matches folded labels while preserving typography and checking empty needles', async () => {
+    const http = createFetchMock([
+      {
+        match: KEV_FEED_URL,
+        respond: new Response(
+          buildKevFeedBody([
+            {
+              cveID: 'CVE-2026-99999',
+              dateAdded: '2026-09-01',
+              dueDate: '2026-09-04',
+              vendorProject: 'Dassault Systèmes',
+              product: '“Commerce” and Magento – Built-in',
+            },
+          ]),
+        ),
+      },
+    ]);
+    http.install();
+    try {
+      const search = (filters: { vendorProject?: string; product?: string }) =>
+        getKevCatalog().search(filters, 'dateAdded', 'asc', createMockContext());
+      expect(
+        await search({
+          vendorProject: 'Dassault Systemes',
+          product: '"Commerce" and Magento - Built-in',
+        }),
+      ).toMatchObject([
+        { vendorProject: 'Dassault Systèmes', product: '“Commerce” and Magento – Built-in' },
+      ]);
+      for (const field of ['vendorProject', 'product'])
+        await expect(search({ [field]: '\u0301\u0302' })).rejects.toMatchObject({
+          data: { reason: 'empty_search_text', field },
+        });
+    } finally {
+      http.restore();
+    }
+  });
+
   it('preserves sparse optional metadata without losing membership', async () => {
     const http = createFetchMock([
       {

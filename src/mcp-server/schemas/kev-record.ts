@@ -12,20 +12,27 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { normalizeIdSeparators } from '@/mcp-server/schemas/normalize-id-separators.js';
 import { renderUrl } from '@/mcp-server/schemas/render-url.js';
 import { CVE_ID_REGEX, CWE_ID_REGEX } from '@/reference/vulnerability-identifiers.js';
 import { daysBetween } from '@/services/kev-catalog/parse.js';
 import type { KevRecord } from '@/services/kev-catalog/types.js';
 
-/**
- * A CVE identifier as callers type it: whitespace and a lowercase `cve-` prefix
- * are normalized before the pattern check, so `" cve-2026-53266 "` is accepted as
- * `CVE-2026-53266` rather than rejected.
- */
-export const CveIdInputSchema = z.string().trim().toUpperCase().regex(CVE_ID_REGEX);
+const identifier = z.string().trim().toUpperCase().overwrite(normalizeIdSeparators);
 
-/** A CWE identifier as callers type it, normalized the same way — `" cwe-79 "` is `CWE-79`. */
-export const CweIdInputSchema = z.string().trim().toUpperCase().regex(CWE_ID_REGEX);
+/** Normalize caller spellings before checking the canonical CVE pattern. */
+export const CveIdInputSchema = identifier.regex(
+  CVE_ID_REGEX,
+  'Expected a CVE ID like CVE-2021-44228.',
+);
+
+/** Only a year prefix can end with a separator. */
+export const CveIdPrefixInputSchema = identifier
+  .overwrite((id) => (id.endsWith('-') ? id.slice(0, -1) : id))
+  .regex(/^CVE-[0-9]{4}$/, 'Expected a CVE year prefix like CVE-2026.');
+
+/** Normalize caller spellings before checking the canonical CWE pattern. */
+export const CweIdInputSchema = identifier.regex(CWE_ID_REGEX, 'Expected a CWE ID like CWE-79.');
 
 /** An ISO calendar date, `YYYY-MM-DD`. */
 export const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;

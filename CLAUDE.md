@@ -24,8 +24,8 @@ Four keyless CISA datasets, all read-only, served over seven tools, two dataset 
 | `cisa_search_kev` | `kev-catalog`. Filters AND together against the whole snapshot, never a page. |
 | `cisa_get_ssvc` | `vulnrichment` + `kev-catalog`. Computes the BOD 26-04 timeline from three published decision points plus the caller's `assetExposure`. |
 | `cisa_search_ics_advisories` | `csaf-mirror` + `kev-catalog`. FTS5 plus indexed filters over the local index; KEV membership joins the in-memory snapshot and is awaited only under `inKev` — otherwise best-effort, so a KEV outage never fails an advisory search. |
-| `cisa_get_advisory` | `csaf-mirror`. `outlineOnOverflow` at `ADVISORY_OUTLINE_BUDGET` (24,000 UTF-16 code units), `selectSections` on the re-call. `cves` selects entries. Case-sensitive `productIds` and literal, case-insensitive `productQuery` intersect and scope product evidence when vulnerabilities are included. Nonempty selectors imply their target sections. Explicit lists must include them. |
-| `cisa_get_alerts` | `cisa-feeds`. Up to 30 items per call. Extract CVE citations once from the title and complete stripped description before capping it. Full detail expands capped descriptions without an advisory ID. |
+| `cisa_get_advisory` | `csaf-mirror`. `outlineOnOverflow` at `ADVISORY_OUTLINE_BUDGET` (24,000 UTF-16 code units), `selectSections` on the re-call. `cves` selects entries. Case-sensitive `productIds` and `productQuery` (folded literal text including product families) intersect and scope product evidence when vulnerabilities are included. Nonempty selectors imply their target sections. Explicit lists must include them. |
+| `cisa_get_alerts` | `cisa-feeds`. Ten items by default, up to 30 per call. Extract CVE citations once from the title and complete stripped description before capping it. Full detail expands capped descriptions without an advisory ID. |
 | `cisa://kev/{cveId}` | `kev-catalog`. A full membership record with `kevFreshness`. Resource errors distinguish an absent entry from an unavailable catalog. |
 | `cisa://advisory/{advisoryId}` | `csaf-mirror`. Shares the tool's outline threshold. Both return `siblingIds` on hits with other indexed revisions and always keep the requested document. |
 | `cisa-cybersecurity-guide` skill resource | Root `skills/cisa-cybersecurity-guide/SKILL.md`, exposed through `createApp({ skills: 'skills' })`. Vulnerability triage, advisory applicability, and evidence coverage workflows. |
@@ -44,7 +44,7 @@ No prompts: every workflow here is a direct lookup or a filtered search the tool
 **Invariants worth keeping**
 
 - Five read tools advertise a 1,000 hard ceiling and share workload caps in `src/mcp-server/read-limits.ts`: CVE status 200, SSVC 50, KEV search 100, ICS search 50, alerts 30. `CISA_CLAMP_OVERSIZED_INPUTS=true` bounds requests with explicit batch `unprocessedIds` or page continuation; false throws non-retryable `read_limit_exceeded`. Clamping logs and increments `mcp.cisa.input.normalized`; counts cover processed CVEs only.
-- KEV and ICS continuations bind the offset to the issuing tool, filters and sort. The current request chooses page size and KEV detail. Previously issued offset cursors remain readable. Alert continuation binds feed and GUID within the available current or cached window. An unavailable anchor gives empty items and restart guidance, never an inferred eviction or historical completeness claim.
+- KEV and ICS continuations bind the offset to the issuing tool, filters and sort. The current request chooses page size and KEV detail. Keep previously issued offsets and scoped cursors readable. Only the empty string and omission restart paging. Alert continuation binds feed and GUID within the available current or cached window. An unavailable anchor gives empty items and restart guidance, never an inferred eviction or historical completeness claim.
 - SSVC results expose `outcome`; `fetch_failed` counts toward `failedCount`, never `notFoundCount`. Partial failures cannot support a notice claiming no SSVC exists; all processed lookups failing remains retryable `enrichment_source_unavailable`.
 - Both advisory outline arms retain the complete `advisory` header, including URLs and attribution. Remediations, flags, and threats retain `groupIds`; grouped `productIds` union direct IDs with group members in document order, while direct-only arrays keep their order and duplicates. Unresolved references remain unresolved. Ingest content version 4 backfills vulnerability references, FIRST CVSS v4 vectors, and vendor advisory search data on unchanged documents. Ingest content version 5 backfills document-wide notes and recognizes the additional FIRST calculator paths. Fields introduced by re-ingest stay optional on older rows.
 - Boot never depends on the advisory corpus. KEV, SSVC, and alert tools serve from the first request; the index seeds in the background and reports `mirror_not_ready` until it lands.
@@ -58,7 +58,7 @@ No prompts: every workflow here is a direct lookup or a filtered search the tool
 - Partial seeds and refreshes retain applied rows, their ingested high-water `checkpoint` and the prior successful-completion markers. A mixed first seed can serve its usable rows. Zero hits disclose missing coverage. Retry an incomplete archive with `init` and an incomplete manifest with `refresh`.
 - Closing cancels pending boot preflight, active sync, and first-seed retries before closing the store. An automatic first seed skipped under contention rechecks with an unref'd delay capped at five seconds until ready or closed; a seed that fails waits for the next scheduled pass instead. Cron `off` does not disable the recheck, while auto-init false does.
 - Two processes never sync one index at once. Seed and refresh go through `CsafMirrorService.sync()`, whose `mirror_meta` lease (`sync-lease.ts`) covers preflight and coordinates with older server and CLI versions; the framework lease additionally fences page and state commits. Never call `mirrorInstance.runSync()` directly outside tests.
-- When a projection changes, backfill unchanged advisories too. Schema migration 4 can build its FTS column from the stored normalized document. If the required data exists only upstream, raise `INGEST_CONTENT_VERSION` in `src/services/csaf-mirror/ingest.ts` to request an archive re-ingest. Incremental refresh visits only revised documents. A new auxiliary table needs a migration and a raised store-spec `version`.
+- When a projection changes, backfill unchanged advisories too. Migrations 4 and 5 derive narrative text, product families and folded label columns from the stored normalized document. If the required data exists only upstream, raise `INGEST_CONTENT_VERSION` in `src/services/csaf-mirror/ingest.ts` to request an archive re-ingest. Incremental refresh visits only revised documents. A new auxiliary table needs a migration and a raised store-spec `version`.
 - Report the computed BOD 26-04 timeline and CISA's assigned KEV due date separately. Assess agreement only when the KEV entry cites BOD 26-04, exposure is stated, and both values can be compared.
 - Preserve definitions from branches, `full_product_names`, and relationships; never synthesize dangling IDs. Relationship references are flat fields and `identificationHelper` is lossless JSON text. Product selection retains whole-document totals and marks `selected` independently of legacy `truncated`.
 - Escape upstream text and caller filters only when rendering Markdown. Keep stored and structured values verbatim, including notices. Verify literal text and usable web destinations through a Markdown parser.
@@ -116,6 +116,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { applyReadLimit } from '@/mcp-server/read-limits.js';
 import { CveIdInputSchema, KevRecordSchema, renderKevRecord, toKevRecordOutput, toKevRecordSummary, toMissingKevOutput } from '@/mcp-server/schemas/kev-record.js';
+import { CVE_ID_REGEX } from '@/reference/vulnerability-identifiers.js';
 import { getKevCatalog } from '@/services/kev-catalog/kev-catalog-service.js';
 
 export const checkCveStatusTool = tool('cisa_check_cve_status', {
@@ -131,7 +132,7 @@ export const checkCveStatusTool = tool('cisa_check_cve_status', {
   }),
   output: z.object({
     results: z.array(KevRecordSchema).describe('One result per processed CVE, in the order supplied.'),
-    unprocessedIds: z.array(CveIdInputSchema).optional().describe('Normalized IDs to send in a follow-up call.'),
+    unprocessedIds: z.array(z.string().regex(CVE_ID_REGEX)).optional().describe('Normalized IDs to send in a follow-up call.'),
     foundCount: z.number().int().describe('How many of the requested CVEs are in the catalog.'),
     notFoundCount: z.number().int().describe('How many of the requested CVEs are not in the catalog.'),
   }),
@@ -157,7 +158,7 @@ export const checkCveStatusTool = tool('cisa_check_cve_status', {
     const snapshot = await catalog.snapshot(ctx);
     const asOf = catalog.asOf();
     const project = input.detail === 'summary' ? toKevRecordSummary : toKevRecordOutput;
-    /* CveIdInputSchema already trimmed and uppercased each ID. */
+    /* Input schemas canonicalize separators and case before lookup. */
     const results = input.cveIds.slice(0, count).map((cveId) => {
       const record = snapshot.byId.get(cveId);
       return record ? project(record, asOf) : toMissingKevOutput(cveId);
@@ -333,7 +334,7 @@ See framework CLAUDE.md and the `api-errors` skill for the full auto-classificat
 src/
   index.ts                              # createApp() — services, background refresh, surface registration
   config/
-    server-config.ts                    # The seven CISA_* vars (Zod schema, lazy-parsed) and the per-user index default
+    server-config.ts                    # The eight CISA_* vars (Zod schema, lazy-parsed) and the per-user index default
   reference/
     bod-2604.ts                         # Table 1, its definitions, and the timeline resolver
     cvss.ts                             # Severity bands and the CVSS v2 band derivation

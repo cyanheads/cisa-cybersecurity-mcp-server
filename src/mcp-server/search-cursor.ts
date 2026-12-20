@@ -6,6 +6,7 @@
 import { createHash } from 'node:crypto';
 import { z } from '@cyanheads/mcp-ts-core';
 import { encodeCursor } from '@cyanheads/mcp-ts-core/utils';
+import { decodeCursorJson } from '@/mcp-server/decode-cursor-json.js';
 
 const CursorState = z.object({
   offset: z.int().nonnegative(),
@@ -16,47 +17,40 @@ const CursorState = z.object({
     .optional(),
 });
 
-function readJson(token: string): unknown {
-  const encoded = token.replace(/\s/g, '');
-  if (
-    !/^[A-Za-z0-9+/_-]+={0,2}$/.test(encoded) ||
-    (encoded.endsWith('=') ? encoded.length % 4 !== 0 : encoded.length % 4 === 1)
-  ) {
-    return;
-  }
-  try {
-    return JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
-  } catch (error) {
-    if (error instanceof SyntaxError) return;
-    throw error;
-  }
-}
-
 type QueryValue = string | number | boolean | readonly string[] | undefined;
 
-/** Bind continuations to the effective filters and order, excluding presentation and paging inputs. */
-export function searchCursor(
-  tool: 'cisa_search_kev' | 'cisa_search_ics_advisories',
-  query: Readonly<Record<string, QueryValue>>,
-) {
+type SearchQuery = Readonly<Record<string, QueryValue>>;
+
+function cursorScope(tool: string, query: SearchQuery): string {
   const fields = Object.keys(query)
     .sort()
     .flatMap((key) => (query[key] === undefined ? [] : [[key, query[key]]]));
-  const scope = createHash('sha256')
+  return createHash('sha256')
     .update(JSON.stringify([tool, fields]))
     .digest('hex');
+}
+
+/** Bind continuations to the current filters and order. Older tokens used different label keys. */
+export function searchCursor(
+  tool: 'cisa_search_kev' | 'cisa_search_ics_advisories',
+  query: SearchQuery,
+  legacyOverrides?: SearchQuery,
+) {
+  const scope = cursorScope(tool, query);
   return {
     offset(token: string | undefined, invalid: () => never): number {
-      if (token === undefined) return 0;
-      const state = CursorState.safeParse(readJson(token));
-      if (!state.success || (state.data.scope !== undefined && state.data.scope !== scope)) {
-        return invalid();
+      if (token === undefined || token === '') return 0;
+      const state = CursorState.safeParse(decodeCursorJson(token));
+      if (!state.success) return invalid();
+      const { scope: issued, offset } = state.data;
+      if (issued === undefined || issued === scope) return offset;
+      if (legacyOverrides && issued === cursorScope(tool, { ...query, ...legacyOverrides })) {
+        return offset;
       }
-      return state.data.offset;
+      return invalid();
     },
     next(offset: number, limit: number): string {
-      const state = { offset, limit, scope };
-      return encodeCursor(state);
+      return encodeCursor({ offset, limit, scope });
     },
   };
 }

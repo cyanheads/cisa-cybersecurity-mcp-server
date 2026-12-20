@@ -15,6 +15,7 @@ import {
 import { KevFreshnessSchema, renderKevFreshness } from '@/mcp-server/schemas/kev-freshness.js';
 import {
   CalendarDateInputSchema,
+  CveIdPrefixInputSchema,
   CweIdInputSchema,
   KEV_SUMMARY_NOTE,
   KevRecordSchema,
@@ -36,6 +37,7 @@ import {
   queryTokens,
 } from '@/services/kev-catalog/kev-catalog-service.js';
 import type { KevRecord, KevSnapshot } from '@/services/kev-catalog/types.js';
+import { labelNeedle } from '@/services/label-search.js';
 
 const MAX_PAGE_SIZE = READ_INPUT_LIMITS.cisa_search_kev.cap;
 
@@ -58,7 +60,7 @@ export const searchKevTool = tool('cisa_search_kev', {
       .min(2)
       .optional()
       .describe(
-        "Case-insensitive substring of CISA's own vendor label; surrounding whitespace is trimmed, with at least two characters after trimming.",
+        "Literal substring of CISA's vendor label. Matching folds case, accents, Unicode compatibility forms, dashes, curly quotes and spaces. Requires two characters after trimming.",
       ),
     product: z
       .string()
@@ -66,7 +68,7 @@ export const searchKevTool = tool('cisa_search_kev', {
       .min(2)
       .optional()
       .describe(
-        "Case-insensitive substring of CISA's own product label; surrounding whitespace is trimmed, with at least two characters after trimming.",
+        "Literal substring of CISA's product label. Matching folds case, accents, Unicode compatibility forms, dashes, curly quotes and spaces. Requires two characters after trimming.",
       ),
     nameContains: z
       .string()
@@ -76,17 +78,11 @@ export const searchKevTool = tool('cisa_search_kev', {
         'Strict token match over the vulnerability name and short description: every token must appear. Matching folds case and accents, spells letters such as ß, æ, ø, þ, and ł as ss, ae, o, th, and l, and keeps only the letters a-z and the digits 0-9; a word carrying any other letter or digit, such as one in another script, loses those characters and the response names it, and a value left with none of them is rejected. No fuzzy fallback.',
       ),
     cwe: CweIdInputSchema.optional().describe(
-      'Exact CWE identifier, e.g. CWE-362. Case and surrounding whitespace are normalized. Entries with no CWEs never match.',
+      'Exact CWE identifier, e.g. CWE-362. Ignores case and surrounding whitespace. Spaces or underscores can replace the hyphen. Entries with no CWEs never match.',
     ),
-    cveIdPrefix: z
-      .string()
-      .trim()
-      .toUpperCase()
-      .regex(/^CVE-[0-9]{4}$/)
-      .optional()
-      .describe(
-        'Year scope for the CVE ID, e.g. CVE-2026. Case and surrounding whitespace are normalized.',
-      ),
+    cveIdPrefix: CveIdPrefixInputSchema.optional().describe(
+      'CVE year, e.g. CVE-2026. Ignores case, surrounding whitespace and a trailing separator. Spaces or underscores can replace the hyphen.',
+    ),
     dateAddedFrom: CalendarDateInputSchema.optional().describe(
       'Earliest date added, inclusive, YYYY-MM-DD.',
     ),
@@ -224,11 +220,19 @@ export const searchKevTool = tool('cisa_search_kev', {
         'Swap the range bounds so the From date is not later than the To date, then call this tool again.',
     },
     {
+      reason: 'search_text_too_long',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'nameContains exceeds the search text limit.',
+      retryable: false,
+      thrownBy: 'service',
+      recovery: 'Shorten nameContains to the terms you want to match and try again.',
+    },
+    {
       reason: 'empty_search_text',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'nameContains holds no letter a-z or digit 0-9 once case, accents, and letters such as ß and ø are folded and punctuation is removed, so there is nothing to search for.',
+      when: 'nameContains has no searchable letter a-z or digit 0-9, or vendorProject or product is empty after folding.',
       recovery:
-        'Put at least one word or number in nameContains that uses the letters a-z, accented or not, or the digits 0-9, such as a product or vulnerability term, or omit nameContains to search by the other filters alone.',
+        'Use a word with letters a-z or digits 0-9 in nameContains, or visible characters in vendorProject or product. Omit the empty filter to search without it.',
       thrownBy: 'service',
     },
   ],
@@ -266,14 +270,25 @@ export const searchKevTool = tool('cisa_search_kev', {
 
     const nameQuery =
       filters.nameContains === undefined ? undefined : queryTokens(filters.nameContains);
-    const pagination = searchCursor('cisa_search_kev', {
-      ...filters,
-      vendorProject: filters.vendorProject?.toLowerCase(),
-      product: filters.product?.toLowerCase(),
-      nameContains: nameQuery && [...new Set(nameQuery.tokens)].sort(),
-      sortBy: input.sortBy,
-      order: input.order,
-    });
+    const pagination = searchCursor(
+      'cisa_search_kev',
+      {
+        ...filters,
+        vendorProject:
+          filters.vendorProject === undefined
+            ? undefined
+            : labelNeedle(filters.vendorProject, 'vendorProject'),
+        product:
+          filters.product === undefined ? undefined : labelNeedle(filters.product, 'product'),
+        nameContains: nameQuery && [...new Set(nameQuery.tokens)].sort(),
+        sortBy: input.sortBy,
+        order: input.order,
+      },
+      {
+        vendorProject: filters.vendorProject?.toLowerCase(),
+        product: filters.product?.toLowerCase(),
+      },
+    );
     const offset = pagination.offset(input.cursor, () => {
       throw ctx.fail('invalid_cursor', 'The pagination cursor is invalid for this search.');
     });

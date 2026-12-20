@@ -59,7 +59,7 @@ export const getAdvisoryTool = tool('cisa_get_advisory', {
 
   input: z.object({
     advisoryId: AdvisoryIdInputSchema.describe(
-      'Advisory identifier, e.g. ICSA-26-260-07 or ICSMA-26-253-02, with an optional revision suffix: a single letter A-F or a numeric -N. Case, surrounding whitespace, and a trailing .json are normalized.',
+      'Advisory ID, e.g. ICSA-26-260-07 or ICSMA-26-253-02, optionally followed by one revision letter or a numeric -N. Ignores case, surrounding whitespace and a trailing .json. Spaces or underscores can replace hyphens.',
     ),
     sections: z
       .array(z.enum(ADVISORY_SECTIONS).describe('One section name, as the outline reports it.'))
@@ -70,7 +70,7 @@ export const getAdvisoryTool = tool('cisa_get_advisory', {
     cves: z
       .array(
         CveIdInputSchema.describe(
-          'One CVE identifier the advisory covers, e.g. CVE-2023-3935. Case and surrounding whitespace are normalized.',
+          'One CVE identifier the advisory covers, e.g. CVE-2023-3935. Ignores case and surrounding whitespace. Spaces or underscores can replace hyphens.',
         ),
       )
       .optional()
@@ -95,7 +95,7 @@ export const getAdvisoryTool = tool('cisa_get_advisory', {
       .min(2)
       .optional()
       .describe(
-        'Literal case-insensitive substring of product names, full definition names or identification helper string values, at least two characters after trimming. Intersects with productIds. Selects products and, with cves, vulnerabilities. Explicit sections must include products.',
+        'Literal substring of product names, families, full definition names or identification helper string values. Matching folds case, accents, Unicode compatibility forms, dashes, curly quotes and spaces. Requires two characters after trimming. Intersects with productIds. Selects products and, with cves, vulnerabilities. Explicit sections must include products.',
       ),
   }),
 
@@ -146,6 +146,14 @@ export const getAdvisoryTool = tool('cisa_get_advisory', {
       when: 'productQuery is set but explicit sections omits products.',
       recovery:
         'Add "products" to sections and include "vulnerabilities" if using cves, or omit sections to select both targets automatically when combined.',
+    },
+    {
+      reason: 'empty_search_text',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'productQuery is empty after folding accents and spaces.',
+      recovery: 'Use at least two visible characters in productQuery or omit the filter.',
+      thrownBy: 'service',
+      retryable: false,
     },
     {
       reason: 'no_matching_product',

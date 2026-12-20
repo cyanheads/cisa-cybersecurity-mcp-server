@@ -20,7 +20,7 @@ import {
   type SqliteHandle,
   type SqliteMirrorStoreSpec,
 } from '@cyanheads/mcp-ts-core/mirror';
-import { advisoryNarrativeText } from './normalize.js';
+import { advisoryNarrativeText, labelColumns } from './normalize.js';
 
 /** The MirrorService-owned primary table. */
 export const ADVISORIES_TABLE = 'ics_advisories';
@@ -138,30 +138,85 @@ const StoredNarrativeSchema = z.object({
   ),
 });
 
+/** Page by immutable rowid to bound temporary memory during a migration. */
+function backfillDocuments(
+  handle: SqliteHandle,
+  update: (rowid: number, document: unknown) => void,
+) {
+  const read = handle.prepare<{ rowid: number; document: string }>(`
+SELECT rowid, document FROM ${ADVISORIES_TABLE}
+WHERE rowid > ? AND document IS NOT NULL ORDER BY rowid LIMIT 100
+`);
+  let cursor = 0;
+  for (;;) {
+    const rows = read.all(cursor);
+    if (!rows.length) break;
+    for (const { rowid, document } of rows) {
+      update(rowid, JSON.parse(document));
+      cursor = rowid;
+    }
+  }
+}
+
 /** Backfill narrative passages from stored documents, then rebuild FTS in the same transaction. */
 const narrativeSearch: Migration = {
   version: 4,
   up(handle: SqliteHandle): void {
     if (!addSearchColumn(handle, 'narrativeText')) return;
-    const read = handle.prepare<{ rowid: number; document: string }>(`
-SELECT rowid, document FROM ${ADVISORIES_TABLE}
-WHERE rowid > ? AND document IS NOT NULL ORDER BY rowid LIMIT 100
-`);
     const write = handle.prepare(
       `UPDATE ${ADVISORIES_TABLE} SET narrativeText = ? WHERE rowid = ?`,
     );
-    // Bound the temporary memory needed for the stored documents during migration.
-    let cursor = 0;
-    for (;;) {
-      const rows = read.all(cursor);
-      if (!rows.length) break;
-      for (const { rowid, document } of rows) {
-        const sources = StoredNarrativeSchema.parse(JSON.parse(document));
-        write.run(advisoryNarrativeText(sources), rowid);
-        cursor = rowid;
-      }
-    }
+    backfillDocuments(handle, (rowid, doc) =>
+      write.run(advisoryNarrativeText(StoredNarrativeSchema.parse(doc)), rowid),
+    );
     rebuildSearchIndex(handle, advisoryStoreSpec(''));
+  },
+};
+
+const StoredLabelsSchema = z.object({
+  products: z.object({
+    vendors: z.array(
+      z.object({
+        name: z.string(),
+        products: z.array(
+          z.object({
+            name: z.string(),
+            family: z.string().optional(),
+            versions: z.array(z.object({ name: z.string().optional() })),
+          }),
+        ),
+      }),
+    ),
+  }),
+});
+
+/** Folded fields are separate from raw FTS text. Updating productsText also indexes family names. */
+const labelSearch: Migration = {
+  version: 5,
+  up(handle) {
+    if (addSearchColumn(handle, 'vendorsFolded', ['productsFolded', 'labelLists'])) {
+      const write = handle.prepare(
+        `UPDATE ${ADVISORIES_TABLE} SET vendorsFolded=?,productsFolded=?,productsText=?,labelLists=? WHERE rowid=?`,
+      );
+      backfillDocuments(handle, (rowid, doc) => {
+        const labels = labelColumns(StoredLabelsSchema.parse(doc).products.vendors);
+        write.run(
+          labels.vendorsFolded,
+          labels.productsFolded,
+          labels.productsText,
+          labels.labelLists,
+          rowid,
+        );
+      });
+      rebuildSearchIndex(handle, advisoryStoreSpec(''));
+    }
+    // On upgraded stores these columns follow the large document on overflow pages.
+    // Create covering indexes here, after the columns exist on both install paths.
+    for (const column of ['vendorsFolded', 'productsFolded']) {
+      handle.exec(
+        `CREATE INDEX IF NOT EXISTS ${ADVISORIES_TABLE}_${column}_idx ON ${ADVISORIES_TABLE}(${column})`,
+      );
+    }
   },
 };
 
@@ -179,13 +234,16 @@ export function advisoryStoreSpec(path: string): SqliteMirrorStoreSpec {
     path,
     table: ADVISORIES_TABLE,
     primaryKey: 'advisoryId',
-    version: 4,
+    version: 5,
     columns: {
       advisoryId: 'TEXT',
       series: 'TEXT',
       title: 'TEXT',
       vendorsText: 'TEXT',
       productsText: 'TEXT',
+      vendorsFolded: 'TEXT',
+      productsFolded: 'TEXT',
+      labelLists: 'TEXT',
       vendorAdvisoriesText: 'TEXT',
       vendorAdvisories: 'TEXT',
       narrativeText: 'TEXT',
@@ -216,6 +274,6 @@ export function advisoryStoreSpec(path: string): SqliteMirrorStoreSpec {
       { columns: ['publisherCategory'] },
       { columns: ['sourcePath'] },
     ],
-    migrations: [auxiliaryTables, cweJunction, vendorAdvisorySearch, narrativeSearch],
+    migrations: [auxiliaryTables, cweJunction, vendorAdvisorySearch, narrativeSearch, labelSearch],
   };
 }

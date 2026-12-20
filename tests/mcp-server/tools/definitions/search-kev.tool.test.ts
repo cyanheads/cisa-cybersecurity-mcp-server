@@ -44,6 +44,41 @@ async function loadCatalog(extraRecords: unknown[] = []) {
 }
 
 describe('cisa_search_kev', () => {
+  it('continues folded labels and old non-ASCII lowercased scopes', async () => {
+    await loadCatalog();
+    const first = await runToolContract(searchKevTool, { vendorProject: 'Ácme', limit: 1 });
+    const { cursor } = z.object({ cursor: z.string() }).parse(first.structuredContent);
+    const legacy =
+      'eyJvZmZzZXQiOjEsImxpbWl0IjoxLCJzY29wZSI6IjJkNDEzOTQyZmYyNDM2N2UyNjAxYmQ4MWVmZGIwOWJhODYyMWNhMjNkN2RmMzZkNjk4NDhiYjdjZWU0OWQ3N2QifQ';
+    for (const input of [
+      { cursor: legacy, vendorProject: 'Ácme' },
+      { cursor, vendorProject: 'Acme' },
+    ]) {
+      const second = await runToolContract(searchKevTool, input);
+      expect(second.structuredContent).toMatchObject({
+        results: [{ cveId: 'CVE-2026-00001', vendorProject: 'Acme Corp' }],
+        hasMore: false,
+      });
+      expect(contentText(second)).toContain('Acme Corp');
+    }
+  });
+  it.each(['vendorProject', 'product'])(
+    'rejects mark-only %s with field-specific recovery',
+    async (field) => {
+      await loadCatalog();
+      const result = await runToolContract(searchKevTool, { [field]: '\u0301\u0302' });
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'empty_search_text',
+            field,
+            recovery: { hint: expect.stringContaining(field) },
+          },
+        },
+      });
+      expect(contentText(result)).toContain('visible characters');
+    },
+  );
   it('returns full records and matching text by default', async () => {
     await loadCatalog();
     const result = await runToolContract(searchKevTool, { limit: 1 });
@@ -251,6 +286,7 @@ describe('cisa_search_kev', () => {
   it('accepts generated and padded integer cursors for the same page', async () => {
     await loadCatalog();
     const first = await runToolContract(searchKevTool, { limit: 1 });
+    expect(await runToolContract(searchKevTool, { cursor: '', limit: 1 })).toEqual(first);
     const { cursor } = z.object({ cursor: z.string() }).parse(first.structuredContent);
     const generated = await runToolContract(searchKevTool, { cursor, limit: 1 });
     const padded = await runToolContract(searchKevTool, {
@@ -896,6 +932,8 @@ describe('cisa_search_kev', () => {
 
     it.each([
       ['cwe', ' cwe-79 ', 'CWE-79'],
+      ['cwe', 'cwe_79', 'CWE-79'],
+      ['cveIdPrefix', 'CVE-2026-', 'CVE-2026'],
       ['cwe', 'cwe-20\n', 'CWE-20'],
       ['cveIdPrefix', 'cve-2026\t', 'CVE-2026'],
       ['cveIdPrefix', ' Cve-2019 ', 'CVE-2019'],
@@ -915,7 +953,7 @@ describe('cisa_search_kev', () => {
     );
 
     it.each([
-      ['cwe', 'cwe_79'],
+      ['cwe', 'cwe__'],
       ['cwe', '79'],
       ['cwe', '   '],
       ['cveIdPrefix', 'CVE-26'],
@@ -1112,6 +1150,26 @@ describe('cisa_search_kev', () => {
         expect(structured.error.data.reason).toBe('empty_search_text');
       },
     );
+
+    it('keeps the 512-unit boundary and gives non-retryable recovery for longer searches', async () => {
+      await loadCatalog();
+      const nameContains = 'a'.repeat(512);
+      const accepted = await runToolContract(searchKevTool, { nameContains });
+      expect(accepted.structuredContent).toMatchObject({ results: [], totalCount: 0 });
+      const rejected = await runToolContract(searchKevTool, { nameContains: `${nameContains}b` });
+      expect(rejected.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'search_text_too_long',
+            retryable: false,
+            field: 'nameContains',
+            recovery: { hint: expect.stringContaining('Shorten nameContains') },
+          },
+        },
+      });
+      expect(contentText(rejected)).toContain('Shorten nameContains to at most 512');
+    });
 
     it('checks the length ceiling first', async () => {
       await loadCatalog();

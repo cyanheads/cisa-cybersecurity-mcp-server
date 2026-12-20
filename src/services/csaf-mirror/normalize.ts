@@ -1,9 +1,8 @@
 /**
  * @fileoverview Pure normalization for CSAF ICS advisories — advisory-ID
  * normalization, product-tree flattening, CVSS computation, sector extraction,
- * the `changes.csv` manifest parser, and the FTS5 `MATCH` and substring `GLOB`
- * builders. No network, no
- * database: every function here takes a parsed document (or a string) and returns
+ * the `changes.csv` manifest parser, search projections and legacy cursor keys.
+ * Every function here takes a parsed document (or a string) and returns
  * plain data, which is what makes the whole ingest path unit-testable against a
  * fixture.
  * @module services/csaf-mirror/normalize
@@ -13,6 +12,7 @@ import { validationError } from '@cyanheads/mcp-ts-core/errors';
 import type { MirrorRow } from '@cyanheads/mcp-ts-core/mirror';
 import { deriveCvssV2Severity, deriveCvssV3Severity } from '@/reference/cvss.js';
 import { extractSectors, SECTOR_NOTE_TITLE } from '@/reference/sectors.js';
+import { foldLabel } from '@/services/label-search.js';
 import { assertSearchTextLength } from '@/services/search-text.js';
 import type {
   AdvisoryAcknowledgment,
@@ -720,11 +720,23 @@ export function advisoryNarrativeText({
   return passages.join(' | ');
 }
 
-/** Project a normalized advisory into the flat mirror row. */
-export function toMirrorRow(doc: NormalizedAdvisory, sourcePath: string): MirrorRow {
-  const maxCvss = computeMaxCvss(doc.vulnerabilities);
-  const vendorNames = doc.products.vendors.map((vendor) => vendor.name);
-  const productNames = doc.products.vendors.flatMap((vendor) =>
+// foldLabel strips every combining mark, so no folded needle can cross this boundary.
+const LABEL_BOUNDARY = '\u034F';
+
+/** Share the label projection between ingest and offline schema upgrades. */
+export function labelColumns(
+  vendors: {
+    name: string;
+    products: {
+      name: string;
+      family?: string | undefined;
+      versions: { name?: string | undefined }[];
+    }[];
+  }[],
+) {
+  const vendorNames = vendors.map((vendor) => vendor.name);
+  const vendorsText = vendorNames.join(' | ');
+  const productNames = vendors.flatMap((vendor) =>
     vendor.products.flatMap((product) => [
       ...new Set([
         product.name,
@@ -732,6 +744,28 @@ export function toMirrorRow(doc: NormalizedAdvisory, sourcePath: string): Mirror
       ]),
     ]),
   );
+  // Append each new family once, leaving existing FTS term frequencies intact.
+  const families = new Set(
+    vendors.flatMap((vendor) =>
+      vendor.products.flatMap((product) => (product.family ? [product.family] : [])),
+    ),
+  );
+  for (const name of productNames) families.delete(name);
+  const products = [...productNames, ...families];
+  const productsText = products.join(' | ');
+  return {
+    vendorsText,
+    productsText,
+    // Some upstream labels contain the FTS separator itself. Preserve exact boundaries.
+    labelLists: JSON.stringify({ vendor: vendorNames, product: [...new Set(products)] }),
+    vendorsFolded: vendorNames.map(foldLabel).join(LABEL_BOUNDARY),
+    productsFolded: products.map(foldLabel).join(LABEL_BOUNDARY),
+  };
+}
+
+/** Project a normalized advisory into the flat mirror row. */
+export function toMirrorRow(doc: NormalizedAdvisory, sourcePath: string): MirrorRow {
+  const maxCvss = computeMaxCvss(doc.vulnerabilities);
   const cves = [...new Set(doc.vulnerabilities.map((vulnerability) => vulnerability.cve))];
   const originatingReferences = vendorAdvisories(doc);
 
@@ -739,8 +773,7 @@ export function toMirrorRow(doc: NormalizedAdvisory, sourcePath: string): Mirror
     advisoryId: doc.advisory.advisoryId,
     series: doc.advisory.series,
     title: doc.advisory.title,
-    vendorsText: vendorNames.join(' | '),
-    productsText: productNames.join(' | '),
+    ...labelColumns(doc.products.vendors),
     vendorAdvisoriesText: originatingReferences.map(({ summary }) => summary ?? '').join(' | '),
     vendorAdvisories: originatingReferences.length ? JSON.stringify(originatingReferences) : null,
     narrativeText: advisoryNarrativeText(doc),
@@ -858,8 +891,8 @@ const lowerAscii = (char: string): string =>
   char >= 'A' && char <= 'Z' ? char.toLowerCase() : char;
 
 /**
- * Build a `GLOB` pattern matching `value` as a case-insensitive substring of a
- * column read through SQLite's `LOWER()`, for the `vendor` and `product` filters.
+ * Reproduce the vendor and product scope keys on cursors issued before
+ * folded substring matching. This pattern is no longer sent to SQLite.
  *
  * `LOWER()` folds A-Z only, so a pattern built from a needle lowercased in
  * JavaScript missed every stored label carrying a non-ASCII capital — `GeutebrÃ¼ck`,

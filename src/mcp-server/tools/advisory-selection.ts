@@ -4,13 +4,14 @@
  */
 
 import type { AdvisoryProducts, AdvisoryVulnerability } from '@/services/csaf-mirror/types.js';
+import { foldLabel, labelNeedle } from '@/services/label-search.js';
 
 /** Search string values only. Keys, JSON escapes and non-string scalars are not identifiers. */
 function helperMatches(json: string, query: string): boolean {
   const pending: unknown[] = [JSON.parse(json)];
   while (pending.length) {
     const value = pending.pop();
-    if (typeof value === 'string' && value.toLowerCase().includes(query)) return true;
+    if (typeof value === 'string' && foldLabel(value).includes(query)) return true;
     if (value && typeof value === 'object') {
       for (const child of Object.values(value)) pending.push(child);
     }
@@ -24,18 +25,21 @@ export function selectProducts(
   exactIds?: ReadonlySet<string>,
   productQuery?: string,
 ) {
-  const query = productQuery?.toLowerCase();
+  const query = productQuery === undefined ? undefined : labelNeedle(productQuery, 'productQuery');
   const ids = new Set<string>();
   let shownProducts = 0;
   const vendors = products.vendors.flatMap((vendor) => {
     const matches = vendor.products.flatMap((product) => {
-      const matchName = !query || product.name.toLowerCase().includes(query);
+      const matchName =
+        !query ||
+        foldLabel(product.name).includes(query) ||
+        (product.family && foldLabel(product.family).includes(query));
       const versions = product.versions.filter((version) => {
         if (exactIds && !exactIds.has(version.productId)) return false;
         if (
           query &&
           !matchName &&
-          !version.name?.toLowerCase().includes(query) &&
+          !(version.name && foldLabel(version.name).includes(query)) &&
           !(version.identificationHelper && helperMatches(version.identificationHelper, query))
         )
           return false;
