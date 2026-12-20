@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.3](changelog/0.6.x/0.6.3.md) — 2026-12-20
+
+ICS searches now find product families, and vendor and product filters match CISA labels across accents and punctuation variants.
+
 ## [0.6.2](changelog/0.6.x/0.6.2.md) — 2026-12-14
 
 Find the fixes for a specific product in a CISA advisory.

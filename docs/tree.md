@@ -1,6 +1,6 @@
 # cisa-cybersecurity-mcp-server - Directory Structure
 
-Generated on: 2026-12-14 22:47:09
+Generated on: 2026-12-20 22:32:06
 
 ```text
 cisa-cybersecurity-mcp-server/
@@ -160,6 +160,7 @@ cisa-cybersecurity-mcp-server/
 │   │   │   ├── advisory.ts
 │   │   │   ├── kev-freshness.ts
 │   │   │   ├── kev-record.ts
+│   │   │   ├── normalize-id-separators.ts
 │   │   │   ├── render-enrichment.ts
 │   │   │   └── render-url.ts
 │   │   ├── tools/
@@ -173,6 +174,7 @@ cisa-cybersecurity-mcp-server/
 │   │   │   │   ├── search-ics-advisories.tool.ts
 │   │   │   │   └── search-kev.tool.ts
 │   │   │   └── advisory-selection.ts
+│   │   ├── decode-cursor-json.ts
 │   │   ├── read-limits.ts
 │   │   └── search-cursor.ts
 │   ├── reference/
@@ -203,6 +205,7 @@ cisa-cybersecurity-mcp-server/
 │   │   │   ├── paths.ts
 │   │   │   ├── types.ts
 │   │   │   └── vulnrichment-service.ts
+│   │   ├── label-search.ts
 │   │   ├── refresh-schedule.ts
 │   │   ├── search-text.ts
 │   │   └── upstream-http.ts
@@ -244,6 +247,7 @@ cisa-cybersecurity-mcp-server/
 │   │   │       ├── list-reference.tool.test.ts
 │   │   │       ├── search-ics-advisories.tool.test.ts
 │   │   │       └── search-kev.tool.test.ts
+│   │   ├── identifier-inputs.test.ts
 │   │   ├── read-limits.test.ts
 │   │   ├── search-cursor.test.ts
 │   │   └── unopenable-index.test.ts
