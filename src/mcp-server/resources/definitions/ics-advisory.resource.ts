@@ -18,25 +18,30 @@ import {
   ADVISORY_OUTLINE_BUDGET,
   AdvisoryDocumentOutputShape,
   AdvisoryIdInputSchema,
+  advisoryKevCves,
   cvesNarrowingHint,
   extractAdvisorySections,
   indexFreshnessNote,
 } from '@/mcp-server/schemas/advisory.js';
+import { KevFreshnessSchema } from '@/mcp-server/schemas/kev-freshness.js';
 import { getCsafMirror } from '@/services/csaf-mirror/csaf-mirror-service.js';
+import { getKevCatalog } from '@/services/kev-catalog/kev-catalog-service.js';
 
 /** Entries surfaced by `list()` and the maximum completion suggestions. */
 const LIST_LIMIT = 30;
 const COMPLETION_LIMIT = 100;
 const TITLE = 'ICS advisory (CSAF)';
+const KEV_UNLOADED_NOTICE =
+  'KEV membership was not evaluated: the KEV catalog snapshot has not loaded yet, so advisory.kevCves is omitted. Retry in a few seconds, or pass CVE IDs to cisa_check_cve_status.';
 
 export const icsAdvisoryResource = resource('cisa://advisory/{advisoryId}', {
   name: 'ics-advisory',
   title: TITLE,
   description:
-    'One CISA industrial control system advisory, flattened from CSAF 2.0 — affected products with version ranges, per-CVE CVSS and CWE, remediations, document notes, sectors, and revision history. Large advisories return a section outline instead of the whole document; follow up with cisa_get_advisory to request named sections. Listing returns the 30 most recently revised advisories.',
+    'One CISA industrial control system advisory, flattened from CSAF 2.0 — affected products with version ranges, per-CVE CVSS and CWE, remediations, document notes, sectors, revision history, local index sync metadata, and best-effort KEV membership when the KEV snapshot is loaded. Large advisories return a section outline instead of the whole document; follow up with cisa_get_advisory to request named sections, CVEs, or vulnerabilityDetail "summary". Listing returns the 30 most recently revised advisories.',
   mimeType: 'application/json',
-  /* Advisories revise rarely; the index itself refreshes every six hours. */
-  cacheHint: { ttlMs: 21_600_000, cacheScope: 'public' },
+  /* Index sync metadata and KEV membership/freshness can change on any refresh. */
+  cacheHint: { ttlMs: 0, cacheScope: 'private' },
 
   params: z.object({
     advisoryId: AdvisoryIdInputSchema.describe(
@@ -44,7 +49,16 @@ export const icsAdvisoryResource = resource('cisa://advisory/{advisoryId}', {
     ),
   }),
 
-  output: z.object(AdvisoryDocumentOutputShape),
+  output: z.object({
+    ...AdvisoryDocumentOutputShape,
+    kevFreshness: KevFreshnessSchema.optional(),
+    kevNotice: z
+      .string()
+      .optional()
+      .describe(
+        'Present when the KEV catalog snapshot is not loaded and advisory.kevCves could not be evaluated.',
+      ),
+  }),
 
   errors: [
     {
@@ -110,26 +124,31 @@ export const icsAdvisoryResource = resource('cisa://advisory/{advisoryId}', {
     }
 
     const { advisoryId } = params;
-    const [doc, siblingIds] = await Promise.all([
-      mirror.getAdvisory(advisoryId),
-      mirror.getAdvisorySiblingIds(advisoryId),
-    ]);
+    const { doc, siblingIds, indexCheckpoint, indexLastSyncedAt } =
+      await mirror.getAdvisorySnapshot(advisoryId);
     if (!doc) {
-      const index = await mirror.state();
       const siblingHint = siblingIds.length
         ? ` Indexed IDs with the same base: ${siblingIds.join(', ')}.`
         : '';
       throw ctx.fail(
         'advisory_not_found',
-        `No advisory with ID ${advisoryId} is in the index. ${indexFreshnessNote(advisoryId, index)} Call cisa_search_ics_advisories to find the right ID.${siblingHint}`,
+        `No advisory with ID ${advisoryId} is in the index. ${indexFreshnessNote(advisoryId, { checkpoint: indexCheckpoint, lastCompletedAt: indexLastSyncedAt })} Call cisa_search_ics_advisories to find the right ID.${siblingHint}`,
         {
           advisoryId,
-          indexCheckpoint: index.checkpoint,
-          indexLastSyncedAt: index.lastCompletedAt,
+          indexCheckpoint,
+          indexLastSyncedAt,
         },
       );
     }
 
+    const kevView = getKevCatalog().currentView();
+    const advisory = kevView
+      ? { ...doc.advisory, kevCves: advisoryKevCves(doc, kevView.snapshot.byId) }
+      : doc.advisory;
+    const kevMeta = kevView
+      ? { kevFreshness: kevView.kevFreshness }
+      : { kevNotice: KEV_UNLOADED_NOTICE };
+    const indexMeta = { indexCheckpoint, indexLastSyncedAt };
     const siblings = siblingIds.length ? { siblingIds } : {};
     const result = outlineOnOverflow(doc as unknown as Record<string, unknown>, {
       budget: ADVISORY_OUTLINE_BUDGET,
@@ -149,11 +168,13 @@ export const icsAdvisoryResource = resource('cisa://advisory/{advisoryId}', {
       return {
         ...outline,
         ...siblings,
-        advisory: doc.advisory,
+        ...indexMeta,
+        ...kevMeta,
+        advisory,
         outlineNotice: `Advisory too large to inline against a ${ADVISORY_OUTLINE_BUDGET}-byte budget; this is its section outline. Call cisa_get_advisory with advisoryId "${advisoryId}" and sections naming the sections you need${example}. A selection returns whatever it names, so sum the listed sizes before requesting several.${hint ? ` ${hint}` : ''}`,
       };
     }
-    return { ...result, ...siblings };
+    return { ...result, ...siblings, ...indexMeta, ...kevMeta, advisory };
   },
 
   /* Listing and completion degrade to empty on an unopenable index: a throw here

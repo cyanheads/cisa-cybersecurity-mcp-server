@@ -6,7 +6,14 @@
  * @module services/kev-catalog/parse
  */
 
-import type { KevDirective, KevRecord, KevReference, KevReferenceKind } from './types.js';
+import type {
+  KevDirective,
+  KevRecord,
+  KevReference,
+  KevReferenceKind,
+  KevRemovedEntry,
+  KevRevision,
+} from './types.js';
 
 /** Canonical catalog entry URL for a CVE — the same link CISA's own enrichment cites. */
 export function kevCatalogUrl(cveId: string): string {
@@ -274,4 +281,229 @@ export function daysBetween(from: string, to: string): number {
   const end = Date.parse(`${to}T00:00:00Z`);
   if (Number.isNaN(start) || Number.isNaN(end)) return 0;
   return Math.round((end - start) / 86_400_000);
+}
+
+/**
+ * The four KEV fields tracked for post-addition revisions in `cisagov/kev-data`,
+ * compared as raw non-empty trimmed strings so column backfills (`undefined` →
+ * value) and trailing-whitespace cleanups never emit spurious revisions.
+ */
+export const KEV_TRACKED_SNAPSHOT_FIELDS = [
+  'dueDate',
+  'requiredAction',
+  'knownRansomwareCampaignUse',
+  'forensicTriage',
+] as const;
+
+/** One KEV entry reduced to its raw non-empty trimmed tracked fields. */
+export interface KevHistoryEntry {
+  dueDate?: string;
+  forensicTriage?: string;
+  knownRansomwareCampaignUse?: string;
+  requiredAction?: string;
+}
+
+/** One parseable `known_exploited_vulnerabilities.json` snapshot for history diffing. */
+export interface ParsedKevHistorySnapshot {
+  catalogVersion: string;
+  entries: Map<string, KevHistoryEntry>;
+}
+
+/** Diff between two consecutive parseable KEV history snapshots. */
+export interface KevHistoryDiff {
+  readded: string[];
+  removed: KevRemovedEntry[];
+  revisions: Array<{ cveId: string; revision: KevRevision }>;
+}
+
+/** Compact tuple for persisting a single baseline entry: `[dueDate, actionIndex, ransomware, forensicTriage]`. */
+export type CompactHistoryTuple = [string | null, number, string | null, string | null];
+
+/** Interned on-disk representation of a KEV history baseline snapshot (~102 KB vs ~350 KB naive). */
+export interface CompactKevHistoryBaseline {
+  actions: string[];
+  entries: Record<string, CompactHistoryTuple>;
+}
+
+function rawNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
+ * Parse a raw `known_exploited_vulnerabilities.json` snapshot for history
+ * diffing without applying `toKevRecord()` defaults (which coerce an absent
+ * `forensicTriage` to `'No'` and would manufacture false revisions on the
+ * `2026-09-01` column backfill). Returns `null` when the JSON is truncated,
+ * malformed, or has an inconsistent envelope or duplicate/invalid CVE ID.
+ */
+export function parseRawKevHistorySnapshot(rawText: string): ParsedKevHistorySnapshot | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return null;
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const envelope = parsed as {
+    catalogVersion?: unknown;
+    count?: unknown;
+    vulnerabilities?: unknown;
+  };
+  const catalogVersion = rawNonEmptyString(envelope.catalogVersion);
+  if (!catalogVersion || !Array.isArray(envelope.vulnerabilities)) return null;
+  if (
+    envelope.count !== undefined &&
+    (!Number.isSafeInteger(envelope.count) || envelope.count !== envelope.vulnerabilities.length)
+  ) {
+    return null;
+  }
+
+  const entries = new Map<string, KevHistoryEntry>();
+  for (const item of envelope.vulnerabilities) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+    const raw = item as RawKevRecord;
+    const cveId = rawNonEmptyString(raw.cveID)?.toUpperCase();
+    if (!cveId || !CVE_ID.test(cveId) || entries.has(cveId)) return null;
+
+    const entry: KevHistoryEntry = {};
+    const dueDate = rawNonEmptyString(raw.dueDate);
+    if (dueDate !== undefined) {
+      if (!ISO_DATE.test(dueDate)) return null;
+      entry.dueDate = dueDate;
+    }
+    const requiredAction = rawNonEmptyString(raw.requiredAction);
+    if (requiredAction !== undefined) entry.requiredAction = requiredAction;
+    const ransomware = rawNonEmptyString(raw.knownRansomwareCampaignUse);
+    if (ransomware !== undefined) entry.knownRansomwareCampaignUse = ransomware;
+    const forensicTriage = rawNonEmptyString(raw.forensicTriage);
+    if (forensicTriage !== undefined) entry.forensicTriage = forensicTriage;
+    entries.set(cveId, entry);
+  }
+
+  return { catalogVersion, entries };
+}
+
+/**
+ * Diff two consecutive parseable snapshots (`prev` → `curr`) and emit removals,
+ * re-additions of previously removed entries, and raw non-empty trimmed field
+ * revisions in deterministic CVE and field order.
+ */
+export function diffKevHistorySnapshots(
+  prev: ReadonlyMap<string, KevHistoryEntry>,
+  curr: ReadonlyMap<string, KevHistoryEntry>,
+  currentlyRemoved: ReadonlyMap<string, KevRemovedEntry>,
+  catalogVersion: string,
+  changedOn: string,
+): KevHistoryDiff {
+  const removed: KevRemovedEntry[] = [];
+  const readded: string[] = [];
+  const revisions: Array<{ cveId: string; revision: KevRevision }> = [];
+
+  for (const cveId of [...prev.keys()].sort()) {
+    if (curr.has(cveId)) continue;
+    const oldEntry = prev.get(cveId);
+    if (!oldEntry) continue;
+    removed.push({ cveId, removedOn: changedOn, lastDueDate: oldEntry.dueDate ?? '' });
+    revisions.push({
+      cveId,
+      revision: {
+        catalogVersion,
+        changedOn,
+        field: 'catalogMembership',
+        from: 'listed',
+        to: 'removed',
+      },
+    });
+  }
+
+  for (const cveId of [...curr.keys()].sort()) {
+    const oldEntry = prev.get(cveId);
+    if (!oldEntry) {
+      if (currentlyRemoved.has(cveId)) {
+        readded.push(cveId);
+        revisions.push({
+          cveId,
+          revision: {
+            catalogVersion,
+            changedOn,
+            field: 'catalogMembership',
+            from: 'removed',
+            to: 'listed',
+          },
+        });
+      }
+      continue;
+    }
+
+    const newEntry = curr.get(cveId);
+    if (!newEntry) continue;
+    for (const field of KEV_TRACKED_SNAPSHOT_FIELDS) {
+      const from = oldEntry[field];
+      const to = newEntry[field];
+      if (from !== undefined && to !== undefined && from !== to) {
+        revisions.push({
+          cveId,
+          revision: { catalogVersion, changedOn, field, from, to },
+        });
+      }
+    }
+  }
+
+  return { readded, removed, revisions };
+}
+
+/** Intern `requiredAction` strings and pack a baseline snapshot for disk caching. */
+export function compactHistoryBaseline(
+  entries: ReadonlyMap<string, KevHistoryEntry>,
+): CompactKevHistoryBaseline {
+  const actions: string[] = [];
+  const actionIndex = new Map<string, number>();
+  const packed: Record<string, CompactHistoryTuple> = Object.create(null);
+
+  for (const cveId of [...entries.keys()].sort()) {
+    const entry = entries.get(cveId);
+    if (!entry) continue;
+    let idx = -1;
+    if (entry.requiredAction !== undefined) {
+      const existing = actionIndex.get(entry.requiredAction);
+      if (existing !== undefined) {
+        idx = existing;
+      } else {
+        idx = actions.length;
+        actions.push(entry.requiredAction);
+        actionIndex.set(entry.requiredAction, idx);
+      }
+    }
+    packed[cveId] = [
+      entry.dueDate ?? null,
+      idx,
+      entry.knownRansomwareCampaignUse ?? null,
+      entry.forensicTriage ?? null,
+    ];
+  }
+
+  return { actions, entries: packed };
+}
+
+/** Expand a compact cached baseline back into a lossless `Map<cveId, KevHistoryEntry>`. */
+export function expandHistoryBaseline(
+  compact: CompactKevHistoryBaseline,
+): Map<string, KevHistoryEntry> {
+  const entries = new Map<string, KevHistoryEntry>();
+  for (const [cveId, tuple] of Object.entries(compact.entries)) {
+    const [dueDate, actionIdx, ransomware, forensicTriage] = tuple;
+    const entry: KevHistoryEntry = {};
+    if (dueDate !== null) entry.dueDate = dueDate;
+    if (actionIdx >= 0) {
+      const action = compact.actions[actionIdx];
+      if (action !== undefined) entry.requiredAction = action;
+    }
+    if (ransomware !== null) entry.knownRansomwareCampaignUse = ransomware;
+    if (forensicTriage !== null) entry.forensicTriage = forensicTriage;
+    entries.set(cveId, entry);
+  }
+  return entries;
 }

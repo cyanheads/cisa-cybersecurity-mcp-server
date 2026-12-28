@@ -117,6 +117,153 @@ type Structured = {
 describe('cisa_search_ics_advisories', () => {
   let dir: string;
 
+  it('filters and sorts published by CISA release date while exposing CSAF initialReleaseDate on both surfaces', async () => {
+    const makeDoc = (
+      id: string,
+      initialReleaseDate: string,
+      currentReleaseDate: string,
+      category: 'coordinator' | 'other' = 'other',
+    ) => ({
+      ...REPUBLISHED_ADVISORY,
+      document: {
+        ...REPUBLISHED_ADVISORY.document,
+        title: `Advisory ${id}`,
+        publisher: { name: category === 'other' ? 'Vendor Co' : 'CISA', category },
+        tracking: {
+          ...REPUBLISHED_ADVISORY.document.tracking,
+          id,
+          initial_release_date: initialReleaseDate,
+          current_release_date: currentReleaseDate,
+        },
+      },
+    });
+    await seedMirror([
+      {
+        name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-316-02.json',
+        data: JSON.stringify(
+          makeDoc('ICSA-26-316-02', '2026-10-30T00:00:00.000000Z', '2026-11-12T07:00:00.000000Z'),
+        ),
+      },
+      {
+        name: 'CSAF-develop/csaf_files/OT/white/2025/icsa-25-182-02.json',
+        data: JSON.stringify(
+          makeDoc('ICSA-25-182-02', '2023-11-28T07:00:00.000000Z', '2023-12-05T07:00:00.000000Z'),
+        ),
+      },
+      {
+        name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-300-01.json',
+        data: JSON.stringify(
+          makeDoc(
+            'ICSA-26-300-01',
+            '2026-10-27T00:00:00.000000Z',
+            '2026-10-27T00:00:00.000000Z',
+            'coordinator',
+          ),
+        ),
+      },
+      {
+        name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-366-01.json',
+        data: JSON.stringify(
+          makeDoc(
+            'ICSA-26-366-01',
+            '2026-12-31T00:00:00.000000Z',
+            '2026-12-31T00:00:00.000000Z',
+            'coordinator',
+          ),
+        ),
+      },
+    ]);
+
+    const nov = await runToolContract(searchIcsAdvisoriesTool, {
+      publishedFrom: '2026-11-01',
+      publishedTo: '2026-11-30',
+    });
+    expect(nov.isError).toBeFalsy();
+    expect(nov.structuredContent).toMatchObject({
+      totalCount: 1,
+      results: [
+        {
+          advisoryId: 'ICSA-26-316-02',
+          published: '2026-11-12',
+          initialReleaseDate: '2026-10-30T00:00:00.000000Z',
+          revised: '2026-11-12T07:00:00.000000Z',
+        },
+      ],
+    });
+    expect(contentText(nov)).toContain('**Published:** 2026-11-12');
+    expect(contentText(nov)).toContain(
+      '**Initial release date (CSAF):** 2026-10-30T00:00:00.000000Z',
+    );
+
+    const ordered = await runToolContract(searchIcsAdvisoriesTool, {
+      sortBy: 'published',
+      order: 'asc',
+    });
+    expect(
+      (
+        ordered.structuredContent as { results: Array<{ advisoryId: string; published: string }> }
+      ).results.map(({ advisoryId, published }) => [advisoryId, published]),
+    ).toEqual([
+      ['ICSA-25-182-02', '2025-07-01'],
+      ['ICSA-26-300-01', '2026-10-27'],
+      ['ICSA-26-316-02', '2026-11-12'],
+      ['ICSA-26-366-01', '2026-12-31T00:00:00.000000Z'],
+    ]);
+  });
+
+  it('returns cwes and cweCount on both surfaces, caps at 20, pins matched cwe past 20, and handles 0-CWE rows', async () => {
+    const manyCwes = Array.from({ length: 25 }, (_, i) => ({
+      cve: `CVE-2026-${20000 + i}`,
+      cwe: { id: `CWE-${(25 - i) * 10}`, name: `Weakness ${25 - i}` },
+    }));
+    const manyDoc = {
+      ...FULL_ADVISORY,
+      document: {
+        ...FULL_ADVISORY.document,
+        title: 'Many CWEs Advisory',
+        tracking: { ...FULL_ADVISORY.document.tracking, id: 'ICSA-26-320-01' },
+      },
+      vulnerabilities: manyCwes,
+    };
+    await seedMirror([
+      ...BASE_ENTRIES,
+      {
+        name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-320-01.json',
+        data: JSON.stringify(manyDoc),
+      },
+    ]);
+
+    const all = await runToolContract(searchIcsAdvisoriesTool, { limit: 10 });
+    expect(all.isError).toBeFalsy();
+    const byId = new Map(
+      (
+        all.structuredContent as {
+          results: Array<{ advisoryId: string; cwes?: string[]; cweCount?: number }>;
+        }
+      ).results.map((r) => [r.advisoryId, r]),
+    );
+    expect(byId.get('ICSA-26-260-07')).toMatchObject({ cwes: ['CWE-20'], cweCount: 1 });
+    expect(byId.get('ICSA-14-035-01')).toMatchObject({ cwes: [], cweCount: 0 });
+    const expectedFirst20 = Array.from({ length: 20 }, (_, i) => `CWE-${(i + 1) * 10}`);
+    expect(byId.get('ICSA-26-320-01')).toMatchObject({
+      cwes: expectedFirst20,
+      cweCount: 25,
+    });
+    const allText = contentText(all);
+    expect(allText).toContain('**CWEs (1):** CWE-20');
+    expect(allText).toContain('**CWEs (0):** none listed');
+    expect(allText).toContain(`**CWEs (25):** ${expectedFirst20.join(', ')}`);
+
+    // Filter by a CWE past position 20 — must be pinned in slot 20 in ascending order.
+    const pinned = await runToolContract(searchIcsAdvisoriesTool, { cwe: 'CWE-240' });
+    expect(pinned.isError).toBeFalsy();
+    const expectedPinned = [...expectedFirst20.slice(0, 19), 'CWE-240'];
+    expect(pinned.structuredContent).toMatchObject({
+      results: [{ advisoryId: 'ICSA-26-320-01', cwes: expectedPinned, cweCount: 25 }],
+    });
+    expect(contentText(pinned)).toContain(`**CWEs (25):** ${expectedPinned.join(', ')}`);
+  });
+
   it('returns exact identifier routes for mixed text independent of other filters', async () => {
     await seedMirror();
     const result = await runToolContract(searchIcsAdvisoriesTool, {
@@ -743,21 +890,29 @@ UPDATE mirror_meta SET value = '3' WHERE key = 'ingest_content_version';
       expect(markdownHtml(contentText(result)).split('vendor=*probe*')).toHaveLength(3);
     });
 
-    it('renders literal advisory labels, sector notes and link destinations', async () => {
+    it('renders literal advisory labels, sector notes, dates, CWEs, and link destinations', async () => {
       const result = await runToolContract(searchIcsAdvisoriesTool, { limit: 1 });
       const output = searchIcsAdvisoriesTool.output.parse(result.structuredContent);
       const row = output.results[0]!;
       Object.assign(row, {
         title: '*title* #',
         vendors: ['*vendor*'],
+        cwes: ['CWE-20', 'CWE-*weird* <tag>'],
+        cweCount: 2,
+        initialReleaseDate: '2026-10-30T00:00:00Z *initial* <raw>',
         sectors: ['*sector*'],
         sectorsRaw: '*note*',
         url: 'https://example.org/*web*',
         csafUrl: 'https://example.org/*csaf*',
       });
+      // Non-standard upstream CWE values still validate against the output schema.
+      expect(searchIcsAdvisoriesTool.output.parse(output).results[0]?.cwes).toEqual(row.cwes);
       const html = markdownHtml(firstText(searchIcsAdvisoriesTool.format?.(output)));
       for (const value of [row.title, ...row.vendors, ...row.sectors, row.sectorsRaw])
         expect(html).toContain(value);
+      expect(html).toContain('CWE-20, CWE-*weird* &lt;tag&gt;');
+      expect(html).toContain('2026-10-30T00:00:00Z *initial* &lt;raw&gt;');
+      expect(html).not.toContain('<em>weird</em>');
       for (const url of [row.url, row.csafUrl]) expect(html).toContain(`href="${url}">${url}</a>`);
     });
 
@@ -796,9 +951,12 @@ UPDATE mirror_meta SET value = '3' WHERE key = 'ingest_content_version';
       const input = searchIcsAdvisoriesTool.input.parse({ sector: 'Energy' });
       await searchIcsAdvisoriesTool.handler(input, ctx);
       /* The fixture index holds one advisory with no sector note of three. */
-      expect(getEnrichment(ctx).sectorCoverage).toMatch(
-        /^1 of 3 advisories carries no sector note/,
-      );
+      const coverage = getEnrichment(ctx).sectorCoverage as string;
+      expect(coverage).toMatch(/^1 of 3 advisories carries no sector note/);
+      expect(coverage).toContain('near-zero before 2017');
+      expect(coverage).toContain('ICSA-12-349-01');
+      expect(coverage).toContain('ICSA-15-335-03');
+      expect(coverage).not.toContain('every advisory published before 2017 is excluded');
     });
 
     it('emits cvssCoverage when a score filter is applied', async () => {
@@ -972,6 +1130,9 @@ UPDATE mirror_meta SET value = '3' WHERE key = 'ingest_content_version';
           'csafUrl',
           'cveCount',
           'cves',
+          'cweCount',
+          'cwes',
+          'initialReleaseDate',
           'maxCvss',
           'productCount',
           'published',
@@ -989,7 +1150,10 @@ UPDATE mirror_meta SET value = '3' WHERE key = 'ingest_content_version';
       );
       const text = contentText(result);
       expect(text).toContain('### ICSA-26-260-07 — Acme Widgets PLC Remote Code Execution');
+      expect(text).toContain('**Published:** 2026-09-17');
+      expect(text).toContain('**Initial release date (CSAF):** 2026-09-17T12:00:00.000000Z');
       expect(text).toContain('**CVEs (1):** CVE-2026-12345');
+      expect(text).toContain('**CWEs (1):** CWE-20');
       expect(text).toContain('**Applied filters:** vendor=acme');
     });
 
@@ -1107,6 +1271,232 @@ UPDATE mirror_meta SET value = '3' WHERE key = 'ingest_content_version';
           expect(contentText(result)).toContain(expected);
         }
       });
+
+      it('caps suggestion lists at 10 with singular/plural overflow and thousands-grouped counts on both surfaces', async () => {
+        const makeProducts = (prefix: string, count: number) =>
+          Array.from({ length: count }, (_, i) => ({
+            category: 'product_name',
+            name: `${prefix} Unit ${String(i + 1).padStart(2, '0')}`,
+            product: {
+              name: `${prefix} Unit ${String(i + 1).padStart(2, '0')}`,
+              product_id: `${prefix}-${i + 1}`,
+            },
+          }));
+        const makeAdvisory = (
+          id: string,
+          vendors: string[],
+          productPrefix: string,
+          productCount: number,
+        ) => ({
+          ...structuredClone(FULL_ADVISORY),
+          document: {
+            ...structuredClone(FULL_ADVISORY.document),
+            tracking: {
+              ...structuredClone(FULL_ADVISORY.document.tracking),
+              id,
+            },
+          },
+          product_tree: {
+            branches: vendors.map((vendorName, vi) => ({
+              category: 'vendor',
+              name: vendorName,
+              branches:
+                vi === 0 ? makeProducts(productPrefix, productCount) : makeProducts(`Side${vi}`, 1),
+            })),
+          },
+        });
+
+        /* Exact 10 candidates: no overflow sentence. */
+        await seedMirror([
+          {
+            name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-260-10.json',
+            data: JSON.stringify(makeAdvisory('ICSA-26-260-10', ['Alpha Corp'], 'AlphaProd', 10)),
+          },
+          {
+            name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-260-11.json',
+            data: JSON.stringify(makeAdvisory('ICSA-26-260-11', ['Beta Corp'], 'BetaProd', 11)),
+          },
+          {
+            name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-260-12.json',
+            data: JSON.stringify(
+              makeAdvisory(
+                'ICSA-26-260-12',
+                Array.from(
+                  { length: 12 },
+                  (_, i) => `GammaCorp Division ${String(i + 1).padStart(2, '0')}`,
+                ),
+                'GammaProd',
+                13,
+              ),
+            ),
+          },
+        ]);
+        const tenResult = await runToolContract(searchIcsAdvisoriesTool, {
+          product: 'AlphaProd Missing',
+        });
+        const tenNotice = (tenResult.structuredContent as Structured).notice as string;
+        expect(tenNotice).toContain('AlphaProd Unit 10');
+        expect(tenNotice).not.toContain('more label');
+        expect(contentText(tenResult)).toContain(tenNotice);
+
+        /* 11 candidates: 10 listed + singular overflow. */
+        const elevenResult = await runToolContract(searchIcsAdvisoriesTool, {
+          product: 'BetaProd Missing',
+        });
+        const elevenNotice = (elevenResult.structuredContent as Structured).notice as string;
+        expect(elevenNotice).toContain(
+          '1 more label shares a word; search a shorter part of the name (a model or family word) to match it.',
+        );
+        expect(elevenNotice).not.toContain('BetaProd Unit 11');
+        expect(contentText(elevenResult)).toContain(elevenNotice);
+        expect(markdownHtml(contentText(elevenResult))).toContain('1 more label shares a word');
+
+        /* Both vendor (>10) and product (>10) missing in one call: each caps independently at 10. */
+        const bothResult = await runToolContract(searchIcsAdvisoriesTool, {
+          vendor: 'GammaCorp Missing',
+          product: 'GammaProd Missing',
+        });
+        const bothNotice = (bothResult.structuredContent as Structured).notice as string;
+        expect(bothNotice).toContain(
+          '2 more labels share a word; search a shorter part of the name to match them.',
+        );
+        expect(bothNotice).toContain(
+          '3 more labels share a word; search a shorter part of the name (a model or family word) to match them.',
+        );
+        expect(bothNotice).not.toContain('GammaCorp Division 11');
+        expect(bothNotice).not.toContain('GammaProd Unit 11');
+        expect(contentText(bothResult)).toContain(bothNotice);
+
+        /* Thousands-grouped suggestion counts and plural overflow (> 1,000). */
+        const service = getCsafMirror();
+        const search = service.search.bind(service);
+        vi.spyOn(service, 'search').mockImplementationOnce(async (...args) => ({
+          ...(await search(...args)),
+          filterCounts: [
+            {
+              filter: 'product',
+              alone: 0,
+              restoredByDropping: 0,
+              suggestions: Array.from({ length: 10 }, (_, i) => ({
+                label: i === 0 ? 'Siemens SIMATIC S7' : `SIMATIC Model ${i}`,
+                count: i === 0 ? 1074 : 10,
+              })),
+              suggestionTotal: 3100,
+            },
+          ],
+        }));
+        const largeResult = await runToolContract(searchIcsAdvisoriesTool, {
+          product: 'SIMATIC S7-9999 CPU Controller',
+        });
+        const largeNotice = (largeResult.structuredContent as Structured).notice as string;
+        expect(largeNotice).toContain('"Siemens SIMATIC S7" (1,074)');
+        expect(largeNotice).toContain(
+          '3,090 more labels share a word; search a shorter part of the name (a model or family word) to match them.',
+        );
+        expect(contentText(largeResult)).toContain(largeNotice);
+        expect(markdownHtml(contentText(largeResult))).toContain('3,090 more labels share a word');
+
+        /* q description documents singular/plural matching. */
+        expect(searchIcsAdvisoriesTool.input.shape.q.description).toContain('singular and plural');
+      });
+
+      it('matches singular and plural forms identically in q with shared relevance order and cursor scope', async () => {
+        const makeWithTitle = (id: string, title: string, summary: string) => {
+          const doc = structuredClone(FULL_ADVISORY);
+          doc.document.tracking.id = id;
+          doc.document.title = title;
+          doc.document.notes = [{ category: 'summary', title: 'Summary', text: summary }];
+          return doc;
+        };
+        await seedMirror([
+          {
+            name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-260-21.json',
+            data: JSON.stringify(
+              makeWithTitle(
+                'ICSA-26-260-21',
+                'Infusion Pump Buffer Overflow',
+                'Database authentication bypass in HTTP firmware.',
+              ),
+            ),
+          },
+          {
+            name: 'CSAF-develop/csaf_files/OT/white/2026/icsa-26-260-22.json',
+            data: JSON.stringify(
+              makeWithTitle(
+                'ICSA-26-260-22',
+                'Infusion Pumps Protective Relays',
+                'Buffer overflows in HTTPS BIOS RTOS Windows controller.',
+              ),
+            ),
+          },
+        ]);
+
+        const singular = (
+          await runToolContract(searchIcsAdvisoriesTool, {
+            q: 'infusion pump',
+            sortBy: 'relevance',
+            limit: 1,
+          })
+        ).structuredContent as Structured & { cursor?: string };
+        const plural = (
+          await runToolContract(searchIcsAdvisoriesTool, {
+            q: 'infusion pumps',
+            sortBy: 'relevance',
+            limit: 1,
+          })
+        ).structuredContent as Structured & { cursor?: string };
+
+        expect(singular.totalCount).toBe(2);
+        expect(plural.totalCount).toBe(2);
+        expect(singular.results.map((r) => r.advisoryId)).toEqual(
+          plural.results.map((r) => r.advisoryId),
+        );
+        /* Cursor issued by singular query continues cleanly under plural query. */
+        const page2 = await runToolContract(searchIcsAdvisoriesTool, {
+          q: 'infusion pumps',
+          sortBy: 'relevance',
+          limit: 1,
+          cursor: singular.cursor,
+        });
+        expect(page2.isError).toBeFalsy();
+        expect((page2.structuredContent as Structured).results).toHaveLength(1);
+
+        /* Databases/bypasses/relays/overflows match symmetrically; unpaired http/https do not cross-match. */
+        for (const [a, b, minExpected] of [
+          ['buffer overflow', 'buffer overflows', 2],
+          ['database', 'databases', 1],
+          ['bypass', 'bypasses', 1],
+          ['protective relay', 'protective relays', 1],
+        ] as const) {
+          const resA = (await runToolContract(searchIcsAdvisoriesTool, { q: a }))
+            .structuredContent as Structured;
+          const resB = (await runToolContract(searchIcsAdvisoriesTool, { q: b }))
+            .structuredContent as Structured;
+          expect(resA.totalCount).toBeGreaterThanOrEqual(minExpected);
+          expect(resA.totalCount).toBe(resB.totalCount);
+          expect(resA.results.map((r) => r.advisoryId)).toEqual(
+            resB.results.map((r) => r.advisoryId),
+          );
+        }
+        for (const [q, expected] of [
+          ['http', 1],
+          ['https', 1],
+          ['window', 0],
+          ['bio', 0],
+          ['rto', 0],
+        ] as const) {
+          const res = (await runToolContract(searchIcsAdvisoriesTool, { q }))
+            .structuredContent as Structured;
+          expect(res.totalCount).toBe(expected);
+        }
+
+        /* Worst-case 511-char query (128 3-letter words → 128 OR groups) executes cleanly in FTS5. */
+        const worstCaseQ = `${'aaa '.repeat(127)}aaa`;
+        expect(worstCaseQ).toHaveLength(511);
+        const worstRes = await runToolContract(searchIcsAdvisoriesTool, { q: worstCaseQ });
+        expect(worstRes.isError).toBeFalsy();
+        expect((worstRes.structuredContent as Structured).totalCount).toBe(0);
+      });
       it('vendor: notes vendor names are unnormalized', async () => {
         const ctx = createMockContext({ errors: searchIcsAdvisoriesTool.errors });
         const input = searchIcsAdvisoriesTool.input.parse({ vendor: 'NoSuchVendorXYZ' });
@@ -1118,7 +1508,7 @@ UPDATE mirror_meta SET value = '3' WHERE key = 'ingest_content_version';
         const ctx = createMockContext({ errors: searchIcsAdvisoriesTool.errors });
         const input = searchIcsAdvisoriesTool.input.parse({ sector: 'Dams' });
         await searchIcsAdvisoriesTool.handler(input, ctx);
-        expect(getEnrichment(ctx).notice).toContain('Sector coverage begins in 2017');
+        expect(getEnrichment(ctx).notice).toContain('Sector coverage is near-zero before 2017');
       });
 
       it('series ICSMA: notes what the series covers', async () => {
@@ -1429,18 +1819,56 @@ UPDATE mirror_meta SET value = '3' WHERE key = 'ingest_content_version';
           expect(notice).not.toContain('Dropping');
         });
 
-        it('a cwe search with hits carries the same disclosure', async () => {
+        it('a cwe search with hits omits cwes/cweCount and carries the same disclosure', async () => {
           const result = await runToolContract(searchIcsAdvisoriesTool, { cwe: 'CWE-20' });
           const structured = result.structuredContent as Structured;
           expect(structured.totalCount).toBe(1);
+          expect(structured.results[0]).not.toHaveProperty('cwes');
+          expect(structured.results[0]).not.toHaveProperty('cweCount');
           expect(structured.notice).toContain('may be incomplete');
+          expect(contentText(result)).not.toContain('**CWEs');
         });
 
-        it('a search without cwe carries no disclosure', async () => {
+        it('a search without cwe omits cwes/cweCount and discloses why on both surfaces', async () => {
           const result = await runToolContract(searchIcsAdvisoriesTool, { vendor: 'acme' });
-          expect((result.structuredContent as Structured).notice ?? '').not.toContain(
-            'may be incomplete',
+          const structured = result.structuredContent as Structured;
+          expect(structured.totalCount).toBe(1);
+          expect(structured.results[0]).not.toHaveProperty('cwes');
+          expect(structured.results[0]).not.toHaveProperty('cweCount');
+          expect(structured.notice).toContain('Per-result cwes and cweCount are omitted');
+          expect(contentText(result)).not.toContain('**CWEs');
+          expect(contentText(result)).toContain('Per-result cwes and cweCount are omitted');
+        });
+
+        it('a zero-hit search without cwe keeps unrelated filter diagnostics beside the CWE omission notice', async () => {
+          const result = await runToolContract(searchIcsAdvisoriesTool, {
+            vendor: 'NoSuchVendorXYZ',
+          });
+          const structured = result.structuredContent as Structured;
+          expect(structured.totalCount).toBe(0);
+          expect(structured.notice).toContain('not normalized');
+          expect(structured.notice).toContain('Per-result cwes and cweCount are omitted');
+          expect(contentText(result)).toContain(structured.notice as string);
+        });
+
+        it('a capped page without cwe keeps both the cap guidance and the CWE omission notice', async () => {
+          const result = await runToolContract(searchIcsAdvisoriesTool, { limit: 1 });
+          const structured = result.structuredContent as Structured;
+          expect(structured.results[0]).not.toHaveProperty('cwes');
+          expect(structured.notice).toContain('Results capped at 1; showing 1.');
+          expect(structured.notice).toContain('Per-result cwes and cweCount are omitted');
+        });
+
+        it('an index at version 3 (>= CWE_INGEST_CONTENT_VERSION) still returns cwes and cweCount without CWE omission notice', async () => {
+          const handle = await getCsafMirror().mirrorInstance.raw();
+          handle.exec(
+            "INSERT OR REPLACE INTO mirror_meta (key, value) VALUES ('ingest_content_version', '3')",
           );
+          const result = await runToolContract(searchIcsAdvisoriesTool, { vendor: 'acme' });
+          const structured = result.structuredContent as Structured;
+          expect(structured.results[0]).toMatchObject({ cwes: ['CWE-20'], cweCount: 1 });
+          expect(structured.notice ?? '').not.toContain('cwes and cweCount are omitted');
+          expect(contentText(result)).toContain('**CWEs (1):** CWE-20');
         });
       });
     });

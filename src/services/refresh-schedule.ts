@@ -12,6 +12,7 @@ import { logger, schedulerService } from '@cyanheads/mcp-ts-core/utils';
 import { CRON_OFF } from '@/config/server-config.js';
 import type { CsafMirrorService } from '@/services/csaf-mirror/csaf-mirror-service.js';
 import type { KevCatalogService } from '@/services/kev-catalog/kev-catalog-service.js';
+import type { KevHistoryService } from '@/services/kev-catalog/kev-history-service.js';
 
 /** Options for {@link startBackgroundRefresh}. */
 export interface BackgroundRefreshOptions {
@@ -20,6 +21,8 @@ export interface BackgroundRefreshOptions {
   /** Cron for the advisory index refresh; `off` disables it and the boot refresh. */
   csafRefreshCron: string;
   kev: Pick<KevCatalogService, 'refresh'>;
+  /** Optional KEV revision/removal history service polled alongside KEV refresh. */
+  kevHistory?: Pick<KevHistoryService, 'refresh'>;
   /** Cron for the KEV conditional poll; `off` disables it. */
   kevRefreshCron: string;
   mirror: CsafMirrorService;
@@ -36,12 +39,27 @@ export interface BackgroundRefreshOptions {
  * on the schedule covers the short-lived launch that never reaches a tick.
  */
 export async function startBackgroundRefresh(options: BackgroundRefreshOptions): Promise<void> {
-  const { kev, mirror } = options;
+  const { kev, kevHistory, mirror } = options;
   const refreshAdvisories = options.csafRefreshCron !== CRON_OFF;
+  const refreshKevHistory = options.kevRefreshCron !== CRON_OFF;
   const signal = mirror.shutdownSignal;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let retryDelayMs = 1000;
   signal.addEventListener('abort', () => clearTimeout(retry), { once: true });
+
+  const refreshHistorySafely = async (): Promise<void> => {
+    if (!kevHistory || signal.aborted) return;
+    try {
+      await kevHistory.refresh(signal);
+    } catch (error: unknown) {
+      if (signal.aborted) return;
+      logger.warning(
+        `KEV history refresh failed; held history remains available: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+  };
 
   const maintain = async (refresh: boolean): Promise<void> => {
     if (signal.aborted) return;
@@ -78,14 +96,18 @@ export async function startBackgroundRefresh(options: BackgroundRefreshOptions):
   };
 
   const boot = maintain(refreshAdvisories);
+  const historyBoot = refreshKevHistory ? refreshHistorySafely() : Promise.resolve();
 
   await Promise.all([
     boot,
+    historyBoot,
     scheduleJob(
       'kev-catalog-refresh',
       options.kevRefreshCron,
-      () => kev.refresh(),
-      'Conditional refresh of the CISA KEV catalog snapshot',
+      async () => {
+        await Promise.all([kev.refresh(), refreshHistorySafely()]);
+      },
+      'Conditional refresh of the CISA KEV catalog snapshot and revision history',
       signal,
     ),
     scheduleJob(

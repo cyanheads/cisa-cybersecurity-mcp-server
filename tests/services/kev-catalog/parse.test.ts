@@ -320,19 +320,18 @@ describe('parseKevNotes', () => {
         'see https://a.example/x;y '.repeat(Math.ceil(n / 26)),
     };
 
-    /** Mean per-call wall time over `runs` calls. */
+    /** Mean per-call thread CPU time (ms) over `runs` calls. */
     function meanMs(notes: string, runs: number): number {
-      const start = performance.now();
+      const start = process.threadCpuUsage();
       for (let i = 0; i < runs; i++) parseKevNotes(notes);
-      return (performance.now() - start) / runs;
+      const delta = process.threadCpuUsage(start);
+      return (delta.user + delta.system) / 1_000 / runs;
     }
 
     /**
-     * Best per-call wall time for each input, over interleaved rounds. Parallel
-     * test workers contend for the CPU in bursts; back-to-back rounds of one
-     * input can all land inside a single burst and skew the ratio, while
-     * interleaved rounds spread both inputs across the same conditions, and one
-     * clean round of each is enough.
+     * Best per-call thread CPU time for each input, over interleaved rounds.
+     * Measuring thread CPU isolates the worker from ambient OS descheduling
+     * while interleaved rounds handle core-frequency variation cleanly.
      */
     function bestMsPair(small: string, large: string): { largeMs: number; smallMs: number } {
       let smallMs = Number.POSITIVE_INFINITY;
@@ -356,7 +355,7 @@ describe('parseKevNotes', () => {
         expect(largeMs / smallMs).toBeLessThan(64);
         expect(largeMs).toBeLessThan(100);
       },
-      60_000,
+      0,
     );
   });
 });

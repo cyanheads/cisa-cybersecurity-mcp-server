@@ -41,20 +41,58 @@ export function labelNeedle(
   return needle;
 }
 
-/** Rank original spellings by shared whole tokens, then record count, then label. */
+/** Maximum ranked label suggestions returned per zero-hit filter. */
+export const MAX_LABEL_SUGGESTIONS = 10;
+
+/** One ranked label suggestion with its scope count and shared-token count. */
+export interface RankedLabel {
+  count: number;
+  label: string;
+  shared: number;
+}
+
+/** Top-ranked label suggestions plus the total matching candidate count before capping. */
+export interface RankedLabels {
+  labels: RankedLabel[];
+  total: number;
+}
+
+/**
+ * Rank original spellings by shared whole tokens, then record count, then label.
+ * Returns at most {@link MAX_LABEL_SUGGESTIONS} labels alongside the total matching count.
+ */
 export function rankLabels(
   value: string,
   counts: ReadonlyMap<string, number>,
   tokens: (value: string) => string[],
-) {
+): RankedLabels {
   const wanted = new Set(tokens(foldLabel(value)));
-  if (!wanted.size) return [];
-  const labels = [];
+  if (!wanted.size) return { labels: [], total: 0 };
+  const labels: RankedLabel[] = [];
   for (const [label, count] of counts) {
     const shared = new Set(tokens(foldLabel(label))).intersection(wanted).size;
     if (shared) labels.push({ label, count, shared });
   }
-  return labels.sort(
+  labels.sort(
     (a, b) => b.shared - a.shared || b.count - a.count || a.label.localeCompare(b.label, 'en'),
   );
+  return { labels: labels.slice(0, MAX_LABEL_SUGGESTIONS), total: labels.length };
+}
+
+/**
+ * Overflow sentence when matching label candidates exceed the returned cap.
+ * Returns `undefined` when every matching label was already listed.
+ */
+export function labelOverflowNotice(
+  shown: number,
+  total: number,
+  field: 'vendor' | 'vendorProject' | 'product',
+): string | undefined {
+  const more = total - shown;
+  if (more <= 0) return undefined;
+  const count = more.toLocaleString('en-US');
+  const hint = field === 'product' ? ' (a model or family word)' : '';
+  return more === 1
+    ? `1 more label shares a word; search a shorter part of the name${hint} to match it.`
+    : `${count} more labels share a word; search a shorter part of the name${hint} to match them.`;
 }

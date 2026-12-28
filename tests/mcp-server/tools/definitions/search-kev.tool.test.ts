@@ -21,6 +21,7 @@ import {
   KEV_FEED_URL,
   resetKevCatalog,
 } from '@/services/kev-catalog/kev-catalog-service.js';
+import { initKevHistory, resetKevHistory } from '@/services/kev-catalog/kev-history-service.js';
 import { buildKevFeedBody, KEV_RECORDS } from '../../../fixtures/kev-feed.js';
 import { DRIFTING_CATALOG_COUNT } from '../../../helpers/catalog-counts.js';
 import { contentText, firstText } from '../../../helpers/format-text.js';
@@ -411,6 +412,7 @@ describe('cisa_search_kev', () => {
 
   afterEach(() => {
     resetKevCatalog();
+    resetKevHistory();
   });
 
   it('AND-combines filters and paginates with cursor + hasMore', async () => {
@@ -474,13 +476,15 @@ describe('cisa_search_kev', () => {
     expect(enrichment.asOf).toBe('2026-09-10');
   });
 
-  it('emits snapshotCaveat when dateAddedFrom is set', async () => {
+  it('emits snapshotCaveat pointing dateAddedFrom callers to changedFrom/changedTo', async () => {
     await loadCatalog();
     const ctx = createMockContext({ errors: searchKevTool.errors });
     const input = searchKevTool.input.parse({ dateAddedFrom: '2026-01-01' });
     await searchKevTool.handler(input, ctx);
     const enrichment = getEnrichment(ctx);
-    expect(enrichment.snapshotCaveat).toContain('no per-record modified timestamp');
+    expect(enrichment.snapshotCaveat).toContain('changedFrom');
+    expect(enrichment.snapshotCaveat).toContain('changedTo');
+    expect(enrichment.snapshotCaveat).not.toContain('no per-record modified timestamp');
   });
 
   it('does not emit snapshotCaveat when dateAddedFrom is unset', async () => {
@@ -639,6 +643,96 @@ describe('cisa_search_kev', () => {
         'No product label shares a whole token among entries matching the other filters. Drop product and try nameContains.';
       expect(result.structuredContent).toHaveProperty('notice', expect.stringContaining(expected));
       expect(contentText(result)).toContain(expected);
+    });
+
+    const makeLabelRecords = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        ...KEV_RECORDS[0],
+        cveID: `CVE-2026-${String(20000 + i)}`,
+        vendorProject: `Vendor Alpha ${String(i + 1).padStart(2, '0')}`,
+        product: `Windows Server Edition ${String(i + 1).padStart(2, '0')}`,
+      }));
+
+    it('keeps label suggestions uncapped with no overflow sentence when total is 10', async () => {
+      await loadCatalog(makeLabelRecords(10));
+      const ten = await runToolContract(searchKevTool, { product: 'Windows Missing' });
+      const tenNotice = (ten.structuredContent as { notice: string }).notice;
+      expect(tenNotice).toContain('Windows Server Edition 10');
+      expect(tenNotice).not.toContain('more label');
+      expect(contentText(ten)).toContain(tenNotice);
+    });
+
+    it('caps label suggestions at 10 with singular overflow when total is 11', async () => {
+      await loadCatalog(makeLabelRecords(11));
+      const eleven = await runToolContract(searchKevTool, { product: 'Windows Missing' });
+      const elevenNotice = (eleven.structuredContent as { notice: string }).notice;
+      expect(elevenNotice).toContain(
+        '1 more label shares a word; search a shorter part of the name (a model or family word) to match it.',
+      );
+      expect(elevenNotice).not.toContain('Windows Server Edition 11');
+      expect(contentText(eleven)).toContain(elevenNotice);
+      expect(markdownHtml(contentText(eleven))).toContain('1 more label shares a word');
+    });
+
+    it('caps vendorProject and product independently at 10 with plural overflow when both miss', async () => {
+      await loadCatalog(makeLabelRecords(13));
+      const both = await runToolContract(searchKevTool, {
+        vendorProject: 'Vendor Missing',
+        product: 'Windows Missing',
+      });
+      const bothNotice = (both.structuredContent as { notice: string }).notice;
+      expect(bothNotice).toContain(
+        '3 more labels share a word; search a shorter part of the name to match them.',
+      );
+      expect(bothNotice).toContain(
+        '3 more labels share a word; search a shorter part of the name (a model or family word) to match them.',
+      );
+      expect(bothNotice).not.toContain('Vendor Alpha 11');
+      expect(bothNotice).not.toContain('Windows Server Edition 11');
+      expect(contentText(both)).toContain(bothNotice);
+      expect(markdownHtml(contentText(both))).toContain('3 more labels share a word');
+    });
+
+    it('applies <= 3-char word/CamelCase boundary and singular/plural matching in nameContains', async () => {
+      await loadCatalog([
+        {
+          ...KEV_RECORDS[0],
+          cveID: 'CVE-2026-30001',
+          vulnerabilityName: 'Apple iOS Buffer Overflow (RCE)',
+          shortDescription: 'Remote code execution via API bypass in database release.',
+        },
+        {
+          ...KEV_RECORDS[0],
+          cveID: 'CVE-2026-30002',
+          vulnerabilityName: 'Resource Commerce FortiOS iPadOS',
+          shortDescription: 'Rapid escaping in JavaScript WhatsApp and WordPress.',
+        },
+      ]);
+      const idsOf = async (nameContains: string) =>
+        (
+          (await runToolContract(searchKevTool, { nameContains })).structuredContent as {
+            results: Array<{ cveId: string }>;
+          }
+        ).results
+          .map((r) => r.cveId)
+          .filter((id) => id.startsWith('CVE-2026-300'));
+
+      expect(await idsOf('RCE')).toEqual(['CVE-2026-30001']);
+      expect(await idsOf('iOS')).toEqual(['CVE-2026-30001']);
+      expect(await idsOf('dos')).toEqual([]);
+      expect(await idsOf('rdp')).toEqual([]);
+      expect(await idsOf('buffer overflows')).toEqual(['CVE-2026-30001']);
+      expect(await idsOf('databases')).toEqual(['CVE-2026-30001']);
+      expect(await idsOf('bypasses')).toEqual(['CVE-2026-30001']);
+      expect(await idsOf('apis')).toEqual(['CVE-2026-30001']);
+      expect(await idsOf('scripts')).toEqual([]);
+      expect(await idsOf('apps')).toEqual([]);
+
+      /* nameContains description documents both the <=3-char boundary rule and singular/plural matching. */
+      const nameDesc = searchKevTool.input.shape.nameContains.description;
+      expect(nameDesc).toContain('3 or fewer characters');
+      expect(nameDesc).toContain('CamelCase');
+      expect(nameDesc).toContain('singular and plural');
     });
 
     it('cwe matching nothing: explains the empty-cwes exclusion with figures from the loaded snapshot', async () => {
@@ -1279,6 +1373,234 @@ describe('cisa_search_kev', () => {
       const ctx = createMockContext({ errors: searchKevTool.errors });
       const input = searchKevTool.input.parse({ nameContains: 'widget '.repeat(200) });
       await expect(searchKevTool.handler(input, ctx)).rejects.toThrow(/characters/);
+    });
+  });
+
+  describe('changedFrom / changedTo history window and removals', () => {
+    const REVISED_RECORDS = [
+      {
+        ...KEV_RECORDS[0],
+        cveID: 'CVE-2025-55182',
+        vendorProject: 'Meta',
+        product: 'React',
+        dateAdded: '2025-12-05',
+        dueDate: '2025-12-12',
+      },
+      {
+        ...KEV_RECORDS[0],
+        cveID: 'CVE-2025-61882',
+        vendorProject: 'Oracle',
+        product: 'E-Business Suite',
+        dateAdded: '2025-10-06',
+        dueDate: '2025-10-27',
+      },
+      {
+        ...KEV_RECORDS[0],
+        cveID: 'CVE-2025-54253',
+        vendorProject: 'Adobe',
+        product: 'Experience Manager',
+        dateAdded: '2025-10-15',
+        dueDate: '2025-11-05',
+      },
+    ];
+
+    it('rejects changedFrom > changedTo with invalid_date_range', async () => {
+      await loadCatalog();
+      const result = await runToolContract(searchKevTool, {
+        changedFrom: '2025-10-31',
+        changedTo: '2025-10-01',
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_date_range' } },
+      });
+    });
+
+    it('filters current entries with in-range revisions under full, omits under summary, and returns date-filtered removed outside results pagination', async () => {
+      await loadCatalog(REVISED_RECORDS);
+      const http = createFetchMock([]);
+      http.install();
+      try {
+        const full = await runToolContract(searchKevTool, {
+          changedFrom: '2025-10-01',
+          changedTo: '2025-10-31',
+          limit: 1,
+          sortBy: 'dateAdded',
+          order: 'asc',
+        });
+        expect(http.calls).toHaveLength(0);
+        const structured = full.structuredContent as {
+          appliedFilters: Record<string, string>;
+          cursor?: string;
+          hasMore: boolean;
+          kevHistory: { start: string; through: string; stale: boolean };
+          removed: Array<{ cveId: string; removedOn: string; lastDueDate: string }>;
+          results: Array<{ cveId: string; revisions?: Array<{ changedOn: string }> }>;
+          totalCount: number;
+        };
+        expect(structured.appliedFilters).toMatchObject({
+          changedFrom: '2025-10-01',
+          changedTo: '2025-10-31',
+        });
+        expect(structured.kevHistory).toMatchObject({ start: '2025-01-27', stale: false });
+        expect(structured.totalCount).toBe(2);
+        expect(structured.results).toHaveLength(1);
+        expect(structured.hasMore).toBe(true);
+        expect(structured.cursor).toBeDefined();
+        /* Every attached revision falls within [2025-10-01, 2025-10-31]. */
+        expect(structured.results[0]?.revisions?.length).toBeGreaterThan(0);
+        for (const rev of structured.results[0]?.revisions ?? []) {
+          expect(rev.changedOn >= '2025-10-01' && rev.changedOn <= '2025-10-31').toBe(true);
+        }
+        expect(structured.removed).toEqual([
+          { cveId: 'CVE-2025-6264', removedOn: '2025-10-22', lastDueDate: '2025-11-04' },
+        ]);
+        const text = contentText(full);
+        expect(text).toContain('**Removed in window (1):**');
+        expect(text).toContain('CVE-2025-6264 — removed 2025-10-22 (last due date: 2025-11-04)');
+        expect(text).toContain('**KEV history:** 2025-01-27 through');
+
+        /* Cursor rejects changed changedFrom/changedTo and continues with matching bounds under detail: "summary". */
+        const badCursor = await runToolContract(searchKevTool, {
+          changedFrom: '2025-10-02',
+          changedTo: '2025-10-31',
+          limit: 1,
+          sortBy: 'dateAdded',
+          order: 'asc',
+          cursor: structured.cursor,
+        });
+        expect(badCursor.structuredContent).toMatchObject({
+          error: { data: { reason: 'invalid_cursor' } },
+        });
+
+        const page2Summary = await runToolContract(searchKevTool, {
+          changedFrom: '2025-10-01',
+          changedTo: '2025-10-31',
+          limit: 1,
+          sortBy: 'dateAdded',
+          order: 'asc',
+          detail: 'summary',
+          cursor: structured.cursor,
+        });
+        const summaryData = page2Summary.structuredContent as {
+          hasMore: boolean;
+          removed: Array<{ cveId: string }>;
+          results: Array<{ cveId: string; revisions?: unknown }>;
+          summaryNote: string;
+        };
+        expect(summaryData.hasMore).toBe(false);
+        expect(summaryData.results).toHaveLength(1);
+        expect(summaryData.results[0]?.revisions).toBeUndefined();
+        expect(summaryData.removed).toEqual([
+          { cveId: 'CVE-2025-6264', removedOn: '2025-10-22', lastDueDate: '2025-11-04' },
+        ]);
+        expect(summaryData.summaryNote).toContain('revisions');
+      } finally {
+        http.restore();
+      }
+    });
+
+    it('omits removed when neither changedFrom nor changedTo is set, and returns empty removed when none fell in window', async () => {
+      await loadCatalog(REVISED_RECORDS);
+      const plain = await runToolContract(searchKevTool, { vendorProject: 'Meta' });
+      expect(plain.structuredContent).not.toHaveProperty('removed');
+      expect(plain.structuredContent).toMatchObject({ kevHistory: { start: '2025-01-27' } });
+
+      const noRemovals = await runToolContract(searchKevTool, {
+        changedFrom: '2025-12-01',
+        changedTo: '2025-12-10',
+      });
+      expect(noRemovals.structuredContent).toMatchObject({
+        results: [{ cveId: 'CVE-2025-55182' }],
+        removed: [],
+      });
+      expect(contentText(noRemovals)).toContain('**Removed in window:** none');
+    });
+
+    it('renders a truthful notice when results is empty and removed is non-empty', async () => {
+      await loadCatalog();
+      const result = await runToolContract(searchKevTool, {
+        changedFrom: '2025-10-22',
+        changedTo: '2025-10-22',
+      });
+      expect(result.structuredContent).toMatchObject({
+        results: [],
+        totalCount: 0,
+        removed: [{ cveId: 'CVE-2025-6264', removedOn: '2025-10-22', lastDueDate: '2025-11-04' }],
+        notice: expect.stringContaining('1 removed entry fell in the change window'),
+      });
+      expect(contentText(result)).toContain('1 removed entry fell in the change window');
+      expect(contentText(result)).toContain('CVE-2025-6264');
+    });
+
+    it('renders a truthful notice when changedTo precedes 2025-01-27 history coverage', async () => {
+      await loadCatalog();
+      const result = await runToolContract(searchKevTool, { changedTo: '2024-12-31' });
+      expect(result.structuredContent).toMatchObject({
+        results: [],
+        totalCount: 0,
+        removed: [],
+        notice: expect.stringContaining('history begins on 2025-01-27'),
+      });
+      expect(contentText(result)).toContain('2025-01-27');
+      expect(contentText(result)).toContain('2024-12-31');
+    });
+
+    it('attaches only in-range revisions when an entry has revisions both inside and outside the window', async () => {
+      initKevHistory({
+        timeoutMs: 5000,
+        bundledData: {
+          start: '2025-01-27',
+          through: '2026-12-23',
+          baselineSha: '1'.repeat(40),
+          baselineCommitDate: '2026-12-23T00:00:00Z',
+          lastCommitSha: '1'.repeat(40),
+          lastCommitDate: '2026-12-23T00:00:00Z',
+          removed: [],
+          revisions: {
+            'CVE-2026-00001': [
+              {
+                catalogVersion: '2026.05.01',
+                changedOn: '2026-05-01',
+                field: 'dueDate',
+                from: '2026-05-20',
+                to: '2026-05-15',
+              },
+              {
+                catalogVersion: '2026.10.15',
+                changedOn: '2026-10-15',
+                field: 'requiredAction',
+                from: 'Old *text*',
+                to: 'New _text_',
+              },
+            ],
+          },
+        },
+      });
+      await loadCatalog();
+      const result = await runToolContract(searchKevTool, {
+        changedFrom: '2026-10-01',
+        changedTo: '2026-10-31',
+      });
+      expect(result.structuredContent).toMatchObject({
+        results: [
+          {
+            cveId: 'CVE-2026-00001',
+            revisions: [
+              {
+                catalogVersion: '2026.10.15',
+                changedOn: '2026-10-15',
+                field: 'requiredAction',
+                from: 'Old *text*',
+                to: 'New _text_',
+              },
+            ],
+          },
+        ],
+      });
+      const html = markdownHtml(contentText(result));
+      expect(html).toContain('Old *text*');
+      expect(html).toContain('New _text_');
     });
   });
 });

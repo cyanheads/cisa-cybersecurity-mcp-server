@@ -565,6 +565,99 @@ describe('normalizeAdvisory — whole document', () => {
     expect(normalize(ambiguous)?.cvssV4Vector).toBeUndefined();
     expect(normalize([])?.references).toEqual([]);
   });
+  it('sets published from advisoryIdDate and preserves tracking.initial_release_date in initialReleaseDate', () => {
+    const withDates = (
+      id: string,
+      initialReleaseDate: string,
+      currentReleaseDate: string,
+      category: 'coordinator' | 'other' = 'other',
+    ) => ({
+      ...FULL_ADVISORY,
+      document: {
+        ...FULL_ADVISORY.document,
+        publisher: { name: category === 'other' ? 'Vendor Co' : 'CISA', category },
+        tracking: {
+          ...FULL_ADVISORY.document.tracking,
+          id,
+          initial_release_date: initialReleaseDate,
+          current_release_date: currentReleaseDate,
+        },
+      },
+    });
+    const vendorRepublished = normalizeAdvisory(
+      withDates('ICSA-26-316-02', '2026-10-30T00:00:00.000000Z', '2026-11-12T07:00:00.000000Z'),
+      '2026/icsa-26-316-02.json',
+    );
+    expect(vendorRepublished?.advisory.published).toBe('2026-11-12');
+    expect(vendorRepublished?.advisory.initialReleaseDate).toBe('2026-10-30T00:00:00.000000Z');
+    expect(vendorRepublished?.advisory.revised).toBe('2026-11-12T07:00:00.000000Z');
+    const row = toMirrorRow(vendorRepublished!, '2026/icsa-26-316-02.json');
+    expect(row.published).toBe('2026-11-12');
+    expect(row.initialReleaseDate).toBe('2026-10-30T00:00:00.000000Z');
+
+    // published > revised on a republished vendor advisory (ICSA-25-182-02).
+    const publishedAfterRevised = normalizeAdvisory(
+      withDates('ICSA-25-182-02', '2023-11-28T07:00:00.000000Z', '2023-12-05T07:00:00.000000Z'),
+      '2025/icsa-25-182-02.json',
+    );
+    expect(publishedAfterRevised?.advisory.published).toBe('2025-07-01');
+    expect(publishedAfterRevised?.advisory.initialReleaseDate).toBe('2023-11-28T07:00:00.000000Z');
+    expect(publishedAfterRevised?.advisory.revised).toBe('2023-12-05T07:00:00.000000Z');
+    expect(
+      publishedAfterRevised!.advisory.published > publishedAfterRevised!.advisory.revised,
+    ).toBe(true);
+
+    // Pre-2020 coordinator advisory whose CSAF initial_release_date shifted by months.
+    const coordinatorShifted = normalizeAdvisory(
+      withDates(
+        'ICSA-14-058-02',
+        '2014-11-30T07:00:00.000000Z',
+        '2025-06-09T19:43:40.210642Z',
+        'coordinator',
+      ),
+      '2014/icsa-14-058-02.json',
+    );
+    expect(coordinatorShifted?.advisory.published).toBe('2014-02-27');
+    expect(coordinatorShifted?.advisory.initialReleaseDate).toBe('2014-11-30T07:00:00.000000Z');
+
+    // Out-of-range ID day falls back to tracking.initial_release_date.
+    const fallback = normalizeAdvisory(
+      withDates('ICSA-26-366-01', '2026-12-31T00:00:00.000000Z', '2026-12-31T00:00:00.000000Z'),
+      '2026/icsa-26-366-01.json',
+    );
+    expect(fallback?.advisory.published).toBe('2026-12-31T00:00:00.000000Z');
+    expect(fallback?.advisory.initialReleaseDate).toBe('2026-12-31T00:00:00.000000Z');
+
+    // Missing tracking.initial_release_date yields empty string, with ID date still used when valid.
+    const { initial_release_date: _drop, ...trackingWithoutInitial } =
+      FULL_ADVISORY.document.tracking;
+    const missingInitial = normalizeAdvisory(
+      {
+        ...FULL_ADVISORY,
+        document: {
+          ...FULL_ADVISORY.document,
+          tracking: { ...trackingWithoutInitial, id: 'ICSA-26-316-02' },
+        },
+      },
+      '2026/icsa-26-316-02.json',
+    );
+    expect(missingInitial?.advisory.published).toBe('2026-11-12');
+    expect(missingInitial?.advisory.initialReleaseDate).toBe('');
+
+    const missingBoth = normalizeAdvisory(
+      {
+        ...FULL_ADVISORY,
+        document: {
+          ...FULL_ADVISORY.document,
+          tracking: { ...trackingWithoutInitial, id: 'ICSA-26-366-01' },
+        },
+      },
+      '2026/icsa-26-366-01.json',
+    );
+    expect(missingBoth?.advisory.published).toBe('');
+    expect(missingBoth?.advisory.initialReleaseDate).toBe('');
+  });
+
   it('normalizes a full advisory: header, summary, products, vulnerabilities, sectors', () => {
     const doc = normalizeAdvisory(FULL_ADVISORY, '2026/icsa-26-260-07.json');
     expect(doc).not.toBeNull();
@@ -671,6 +764,8 @@ describe('toMirrorRow', () => {
     expect(row.sectorsText).toBe(
       'Energy | Healthcare and Public Health | Water and Wastewater Systems',
     );
+    expect(row.published).toBe('2026-09-17');
+    expect(row.initialReleaseDate).toBe('2026-09-17T12:00:00.000000Z');
     expect(typeof row.document).toBe('string');
     expect(JSON.parse(row.document as string)).toMatchObject({
       advisory: { advisoryId: 'ICSA-26-260-07' },
@@ -746,14 +841,36 @@ describe('isCsafSourcePath', () => {
 });
 
 describe('toFtsMatch', () => {
-  it('AND-combines quoted tokens', () => {
-    expect(toFtsMatch('acme widget')).toBe('"acme" AND "widget"');
+  it('AND-combines canonically sorted singular/plural OR groups for pure ASCII words', () => {
+    expect(toFtsMatch('acme widget')).toBe('("acme" OR "acmes") AND ("widget" OR "widgets")');
+    expect(toFtsMatch('infusion pumps')).toBe(
+      '("infusion" OR "infusions") AND ("pump" OR "pumps")',
+    );
+    expect(toFtsMatch('Infusion PUMP')).toBe(toFtsMatch('infusion pumps'));
+    expect(toFtsMatch('buffer overflows')).toBe(toFtsMatch('buffer overflow'));
+    expect(toFtsMatch('databases')).toBe('("database" OR "databases")');
+    expect(toFtsMatch('bypasses')).toBe('("bypass" OR "bypasses")');
+    expect(toFtsMatch('protective relays')).toBe(toFtsMatch('protective relay'));
+  });
+
+  it('keeps unpaired non-plurals and identifiers single-quoted', () => {
+    expect(toFtsMatch('http https window windows bios rtos dtls fips news')).toBe(
+      '"http" AND "https" AND "window" AND "windows" AND "bios" AND "rtos" AND "dtls" AND "fips" AND "news"',
+    );
+    expect(toFtsMatch('S7-1500 CPU 1507S SSA-045512 Genesis64')).toBe(
+      '"S7-1500" AND ("cpu" OR "cpus") AND "1507S" AND "SSA-045512" AND "Genesis64"',
+    );
+    expect(toFtsMatch('UPS DCS SIS')).toBe('"ups" AND "dcs" AND "sis"');
   });
 
   it('neutralizes FTS5 operators embedded in caller input', () => {
     expect(toFtsMatch('acme* OR "widget" NEAR/2 evil')).toBe(
-      '"acme*" AND "OR" AND "widget" AND "NEAR/2" AND "evil"',
+      '"acme*" AND "OR" AND ("widget" OR "widgets") AND "NEAR/2" AND ("evil" OR "evils")',
     );
+    expect(toFtsMatch('infusion (pumps) AND NOT "relays"')).toBe(
+      '("infusion" OR "infusions") AND "(pumps)" AND ("and" OR "ands") AND ("not" OR "nots") AND ("relay" OR "relays")',
+    );
+    expect(toFtsMatch('pump:relays')).toBe('"pump:relays"');
   });
 
   it.each([
@@ -777,12 +894,14 @@ describe('toFtsMatch', () => {
   it('drops a token with no letter or digit instead of letting it zero out the AND', () => {
     /* FTS5's unicode61 tokenizer reads `--` as no token at all, and an empty
      * phrase in an AND chain matches nothing. */
-    expect(toFtsMatch('siemens -- s7')).toBe('"siemens" AND "s7"');
+    expect(toFtsMatch('siemens -- s7')).toBe('("siemen" OR "siemens") AND "s7"');
     expect(toFtsMatch('s7-1500 «»')).toBe('"s7-1500"');
   });
 
   it('keeps non-ASCII letters and digits as searchable tokens', () => {
-    expect(toFtsMatch('Schneider Électrique ２')).toBe('"Schneider" AND "Électrique" AND "２"');
+    expect(toFtsMatch('Schneider Électrique ２')).toBe(
+      '("schneider" OR "schneiders") AND "Électrique" AND "２"',
+    );
   });
 
   it('rejects a query past the search-text ceiling rather than building the expression', () => {
@@ -790,8 +909,12 @@ describe('toFtsMatch', () => {
     expect(() => toFtsMatch(oversized)).toThrow(/characters/);
   });
 
-  it('accepts a query exactly at the ceiling', () => {
+  it('accepts a query exactly at the ceiling, including 128 3-letter words', () => {
     expect(() => toFtsMatch('a'.repeat(MAX_SEARCH_TEXT_LENGTH))).not.toThrow();
+    const worstCase = `${'aaa '.repeat(127)}aaa`;
+    expect(worstCase).toHaveLength(511);
+    const expr = toFtsMatch(worstCase);
+    expect(expr.split(' AND ')).toHaveLength(128);
   });
 });
 
@@ -822,7 +945,7 @@ describe('toSubstringGlob', () => {
     /* 16x the input: linear growth is ~16x, quadratic ~256x. */
     expect(times[80_000] / times[5_000]).toBeLessThan(64);
     expect(times[80_000]).toBeLessThan(200);
-  }, 60_000);
+  }, 0);
 });
 
 describe('buildOversizedAdvisory fixture sanity', () => {

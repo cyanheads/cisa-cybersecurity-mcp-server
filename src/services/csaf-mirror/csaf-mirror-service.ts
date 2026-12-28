@@ -68,6 +68,7 @@ import {
   type AdvisoryFilterCount,
   type AdvisoryFilterKey,
   type AdvisoryIdentifierRoute,
+  type AdvisoryReadSnapshot,
   type AdvisorySearchFilters,
   type AdvisorySearchPage,
   type AdvisorySearchResult,
@@ -85,6 +86,37 @@ const VENDOR_PREVIEW = 10;
 /** CVEs listed inline on a search result before only the count is reported. */
 const CVE_PREVIEW = 20;
 
+/** CWEs listed inline on a search result before only the count is reported. */
+const CWE_PREVIEW = 20;
+
+const NUMERIC_CWE = /^CWE-(\d+)$/;
+
+/** Sort CWE IDs ascending by numeric suffix, lexicographic tie-break, non-numeric last. */
+function compareCweIds(a: string, b: string): number {
+  const numA = NUMERIC_CWE.exec(a)?.[1];
+  const numB = NUMERIC_CWE.exec(b)?.[1];
+  if (numA !== undefined && numB !== undefined) {
+    const diff = BigInt(numA) - BigInt(numB);
+    return diff < 0n ? -1 : diff > 0n ? 1 : a.localeCompare(b);
+  }
+  if (numA !== undefined) return -1;
+  if (numB !== undefined) return 1;
+  return a.localeCompare(b);
+}
+
+/**
+ * Cap an advisory's ascending CWE list to {@link CWE_PREVIEW}, keeping a
+ * matched `cwe` filter visible in the final slot without breaking ascending order.
+ */
+function previewCwes(sorted: readonly string[], matchedCwe: string | undefined): string[] {
+  if (sorted.length <= CWE_PREVIEW) return [...sorted];
+  if (matchedCwe !== undefined) {
+    const index = sorted.indexOf(matchedCwe);
+    if (index >= CWE_PREVIEW) return [...sorted.slice(0, CWE_PREVIEW - 1), matchedCwe];
+  }
+  return sorted.slice(0, CWE_PREVIEW);
+}
+
 /** Columns the search projection reads. `document` is deliberately not among them. */
 const SEARCH_COLUMNS = [
   'advisoryId',
@@ -101,6 +133,7 @@ const SEARCH_COLUMNS = [
   'sectorsText',
   'sectorsRaw',
   'published',
+  'initialReleaseDate',
   'revised',
   'revision',
   'publisherCategory',
@@ -116,6 +149,7 @@ interface SearchRow {
   attribution: string | null;
   csafUrl: string | null;
   cveCount: number | null;
+  initialReleaseDate: string | null;
   maxCvss: number | null;
   maxCvssSeverity: string | null;
   maxCvssVersion: string | null;
@@ -779,7 +813,13 @@ export class CsafMirrorService {
         )
         .all(...others.flatMap((c) => c.params));
       const labels = new Map(rows.map(({ label, n }) => [label, n]));
-      count.suggestions = rankLabels(value, labels, (text) => text.match(/[\p{L}\p{N}]+/gu) ?? []);
+      const { labels: suggestions, total } = rankLabels(
+        value,
+        labels,
+        (text) => text.match(/[\p{L}\p{N}]+/gu) ?? [],
+      );
+      count.suggestions = suggestions;
+      count.suggestionTotal = total;
     }
     return counts;
   }
@@ -812,7 +852,6 @@ export class CsafMirrorService {
         filter === 'cvssMax',
     );
     const useFts = clauses.some((clause) => clause.filter === 'q');
-    const needsIngestVersion = useFts || Boolean(filters.cwe);
     const where = clauses.map((clause) =>
       clause.filter === 'q' ? `${ADVISORIES_FTS} MATCH ?` : clause.sql,
     );
@@ -850,10 +889,11 @@ export class CsafMirrorService {
         )
         .all(...params, filters.limit, filters.offset);
 
-      const cveMap = this.readCves(
-        handle,
-        rows.map((row) => row.advisoryId),
-      );
+      const advisoryIds = rows.map((row) => row.advisoryId);
+      const cveMap = this.readCves(handle, advisoryIds);
+      const ingestContentVersion = readIngestContentVersion(handle);
+      const hasCweData = (ingestContentVersion ?? 0) >= CWE_INGEST_CONTENT_VERSION;
+      const cweMap = hasCweData ? this.readCwes(handle, advisoryIds) : undefined;
 
       const total = totalRow?.n ?? 0;
       const failedDocumentCount =
@@ -861,7 +901,6 @@ export class CsafMirrorService {
           ? readFailedDocumentCount(handle)
           : 0;
       const partial = failedDocumentCount > 0;
-      const ingestContentVersion = needsIngestVersion ? readIngestContentVersion(handle) : null;
       const cveCounts = exactMembershipCounts(handle, 'cve', [
         ...new Set([
           ...requested,
@@ -873,7 +912,7 @@ export class CsafMirrorService {
         ...(partial ? { failedDocumentCount } : {}),
         ...(total === 0 ? { filterCounts: this.diagnoseMiss(handle, clauses, filters) } : {}),
         ...(coverageNeeded ? { coverage: this.readCoverageCounts(handle) } : {}),
-        ...(needsIngestVersion ? { ingestContentVersion } : {}),
+        ingestContentVersion,
         ...(identifiers.length > 0
           ? {
               identifierRoutes: readIdentifierRoutes(
@@ -881,7 +920,7 @@ export class CsafMirrorService {
                 identifiers,
                 cveCounts,
                 partial,
-                partial || (ingestContentVersion ?? 0) < CWE_INGEST_CONTENT_VERSION,
+                partial || !hasCweData,
               ),
             }
           : {}),
@@ -889,7 +928,14 @@ export class CsafMirrorService {
           ? { unmatchedCves: requested.filter((id) => !cveCounts.has(id)) }
           : {}),
         items: rows.map((row) =>
-          this.toSearchResult(row, cveMap.get(row.advisoryId) ?? [], kevCves, requested),
+          this.toSearchResult(
+            row,
+            cveMap.get(row.advisoryId) ?? [],
+            cweMap ? (cweMap.get(row.advisoryId) ?? []) : undefined,
+            kevCves,
+            requested,
+            filters.cwe,
+          ),
         ),
       };
     });
@@ -897,7 +943,39 @@ export class CsafMirrorService {
 
   /** Read one normalized advisory by ID, or `undefined` when the index has no such row. */
   async getAdvisory(advisoryId: string): Promise<NormalizedAdvisory | undefined> {
+    return this.readAdvisory(await this.store.raw(), advisoryId);
+  }
+
+  /** Find the other indexed canonical IDs sharing this normalized advisory's base. */
+  async getAdvisorySiblingIds(advisoryId: string): Promise<string[]> {
+    return this.readAdvisorySiblingIds(await this.store.raw(), advisoryId);
+  }
+
+  /**
+   * Read an advisory, its indexed sibling IDs, and the index sync metadata
+   * (`checkpoint` and `completed_at`) inside one SQLite read transaction,
+   * without running `COUNT(*)`.
+   */
+  async getAdvisorySnapshot(advisoryId: string): Promise<AdvisoryReadSnapshot> {
     const handle = await this.store.raw();
+    return handle.transaction(() => {
+      const doc = this.readAdvisory(handle, advisoryId);
+      const siblingIds = this.readAdvisorySiblingIds(handle, advisoryId);
+      const sync = handle
+        .prepare<{ checkpoint: string | null; completed_at: string | null }>(
+          'SELECT checkpoint, completed_at FROM mirror_sync_state WHERE id = 1',
+        )
+        .get();
+      return {
+        doc,
+        siblingIds,
+        indexCheckpoint: sync?.checkpoint ?? null,
+        indexLastSyncedAt: sync?.completed_at ?? null,
+      };
+    });
+  }
+
+  private readAdvisory(handle: SqliteHandle, advisoryId: string): NormalizedAdvisory | undefined {
     const row = handle
       .prepare<{ document: string | null }>(
         `SELECT document FROM ${ADVISORIES_TABLE} WHERE advisoryId = ?`,
@@ -907,9 +985,7 @@ export class CsafMirrorService {
     return JSON.parse(row.document) as NormalizedAdvisory;
   }
 
-  /** Find the other indexed canonical IDs sharing this normalized advisory's base. */
-  async getAdvisorySiblingIds(advisoryId: string): Promise<string[]> {
-    const handle = await this.store.raw();
+  private readAdvisorySiblingIds(handle: SqliteHandle, advisoryId: string): string[] {
     const base = advisoryIdBase(advisoryId);
     // A fixed literal GLOB prefix seeks on the advisoryId primary-key index.
     const rows = handle
@@ -948,10 +1024,7 @@ export class CsafMirrorService {
   }
 
   /** Every CVE of each page advisory, alphabetically — the preview is cut from it later. */
-  private readCves(
-    handle: Awaited<ReturnType<MirrorStore['raw']>>,
-    advisoryIds: string[],
-  ): Map<string, string[]> {
+  private readCves(handle: SqliteHandle, advisoryIds: string[]): Map<string, string[]> {
     const map = new Map<string, string[]>();
     if (advisoryIds.length === 0) return map;
     const placeholders = advisoryIds.map(() => '?').join(', ');
@@ -969,11 +1042,32 @@ export class CsafMirrorService {
     return map;
   }
 
+  /** Every distinct CWE of each page advisory in ascending numeric order, in one batch query. */
+  private readCwes(handle: SqliteHandle, advisoryIds: string[]): Map<string, string[]> {
+    const map = new Map<string, string[]>();
+    if (advisoryIds.length === 0) return map;
+    const rows = handle
+      .prepare<{ advisoryId: string; cweId: string }>(
+        `SELECT advisoryId, cweId FROM ${ADVISORY_CWES_TABLE}
+         WHERE advisoryId IN (SELECT value FROM json_each(?))`,
+      )
+      .all(JSON.stringify(advisoryIds));
+    for (const row of rows) {
+      const list = map.get(row.advisoryId) ?? [];
+      map.set(row.advisoryId, list);
+      list.push(row.cweId);
+    }
+    for (const list of map.values()) list.sort(compareCweIds);
+    return map;
+  }
+
   private toSearchResult(
     row: SearchRow,
     cves: string[],
+    cwes: string[] | undefined,
     kevCves: ReadonlySet<string> | undefined,
     requested: readonly string[],
+    matchedCwe: string | undefined,
   ): AdvisorySearchResult {
     const version = row.maxCvssVersion ?? '';
     const membership = requested.length > 0 ? new Set(cves) : undefined;
@@ -989,6 +1083,7 @@ export class CsafMirrorService {
       productCount: row.productCount ?? 0,
       cves: cves.slice(0, CVE_PREVIEW),
       cveCount: row.cveCount ?? 0,
+      ...(cwes !== undefined ? { cwes: previewCwes(cwes, matchedCwe), cweCount: cwes.length } : {}),
       ...(kevCves ? { kevCves: cves.filter((cve) => kevCves.has(cve)) } : {}),
       ...(membership ? { matchedCves: requested.filter((cve) => membership.has(cve)) } : {}),
       ...(row.maxCvss !== null && row.maxCvssSeverity
@@ -1004,6 +1099,7 @@ export class CsafMirrorService {
       sectors: splitList(row.sectorsText) as SectorName[],
       ...(row.sectorsRaw ? { sectorsRaw: row.sectorsRaw } : {}),
       published: row.published ?? '',
+      initialReleaseDate: row.initialReleaseDate ?? '',
       revised: row.revised ?? '',
       revision: row.revision ?? '',
       publisherCategory: row.publisherCategory ?? '',

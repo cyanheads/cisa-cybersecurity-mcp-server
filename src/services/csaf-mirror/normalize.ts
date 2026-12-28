@@ -13,7 +13,7 @@ import type { MirrorRow } from '@cyanheads/mcp-ts-core/mirror';
 import { deriveCvssV2Severity, deriveCvssV3Severity } from '@/reference/cvss.js';
 import { extractSectors, SECTOR_NOTE_TITLE } from '@/reference/sectors.js';
 import { foldLabel } from '@/services/label-search.js';
-import { assertSearchTextLength } from '@/services/search-text.js';
+import { assertSearchTextLength, wordNumberVariants } from '@/services/search-text.js';
 import type {
   AdvisoryAcknowledgment,
   AdvisoryHeader,
@@ -60,9 +60,9 @@ export function advisoryIdBase(advisoryId: string): string {
 /**
  * The date an advisory ID encodes, `YYYY-MM-DD` — year `20YY`, day of year
  * `DDD` — or `null` when the day is out of range for that year or the input is
- * not an advisory ID. It is CISA's publication day, not the document's
- * `published` field: a republished vendor advisory carries the vendor's earlier
- * date there.
+ * not an advisory ID. It is CISA's release date, which `published` stores;
+ * `initialReleaseDate` keeps CSAF `tracking.initial_release_date` verbatim
+ * (which on a republished vendor advisory is often the vendor's earlier date).
  */
 export function advisoryIdDate(advisoryId: string): string | null {
   const match = /^ICS(?:A|MA)-(\d{2})-(\d{3})-/.exec(advisoryId);
@@ -565,13 +565,17 @@ export function normalizeAdvisory(raw: unknown, sourcePath: string): NormalizedA
   const publisherName = str(publisher.name) ?? 'CISA';
   const publisherCategory = str(publisher.category) ?? 'coordinator';
 
+  const initialReleaseDate = str(tracking.initial_release_date) ?? '';
+  const published = advisoryIdDate(advisoryId) ?? initialReleaseDate;
+
   const advisory: AdvisoryHeader = {
     advisoryId,
     title: str(document.title) ?? advisoryId,
     series: advisorySeries(advisoryId),
     status: str(tracking.status) ?? '',
     csafVersion: str(document.csaf_version) ?? '',
-    published: str(tracking.initial_release_date) ?? '',
+    published,
+    initialReleaseDate,
     revised: str(tracking.current_release_date) ?? '',
     revision: str(tracking.version) ?? '',
     publisherCategory,
@@ -786,6 +790,7 @@ export function toMirrorRow(doc: NormalizedAdvisory, sourcePath: string): Mirror
     sectorsText: doc.summary.sectors.join(' | '),
     sectorsRaw: doc.summary.sectorsRaw ?? null,
     published: doc.advisory.published,
+    initialReleaseDate: doc.advisory.initialReleaseDate,
     revised: doc.advisory.revised,
     revision: doc.advisory.revision,
     publisherCategory: doc.advisory.publisherCategory,
@@ -849,8 +854,11 @@ const FTS_TOKEN_CHARACTER = /[\p{L}\p{N}\p{Co}]/u;
  * Build an FTS5 `MATCH` expression from caller free text. Each token is stripped
  * of embedded quotes and wrapped in double quotes, which neutralizes every FTS5
  * operator (`-`, `*`, `:`, `NEAR`, `AND`, `OR`, `NOT`), so reserved syntax in
- * caller input cannot alter the query or raise a SQLite syntax error. Tokens are
- * AND-combined.
+ * caller input cannot alter the query or raise a SQLite syntax error. Pure
+ * ASCII-letter words of three or more letters expand to canonically sorted
+ * singular/plural `OR` groups (`("pump" OR "pumps")`) via
+ * {@link wordNumberVariants}, so singular and plural queries share identical
+ * FTS5 expressions, BM25 rankings, and cursor scopes. Tokens are AND-combined.
  *
  * A token with no letter or digit is dropped: the tokenizer reads it as nothing,
  * and FTS5 answers an empty phrase in an AND chain by matching no row, so
@@ -866,7 +874,7 @@ export function toFtsMatch(input: string): string {
   const tokens = input
     .trim()
     .split(/\s+/)
-    .map((token) => token.replace(/"/g, ''))
+    .map((token) => token.replaceAll('"', ''))
     .filter((token) => FTS_TOKEN_CHARACTER.test(token));
   if (tokens.length === 0) {
     throw validationError(
@@ -880,7 +888,14 @@ export function toFtsMatch(input: string): string {
       },
     );
   }
-  return tokens.map((token) => `"${token}"`).join(' AND ');
+  return tokens
+    .map((token) => {
+      const variants = wordNumberVariants(token);
+      return variants.length > 1
+        ? `(${variants.map((form) => `"${form}"`).join(' OR ')})`
+        : `"${variants[0]}"`;
+    })
+    .join(' AND ');
 }
 
 /** The characters GLOB reads as syntax. Each is matched literally as a one-character class. */

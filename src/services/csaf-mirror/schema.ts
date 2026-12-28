@@ -20,7 +20,7 @@ import {
   type SqliteHandle,
   type SqliteMirrorStoreSpec,
 } from '@cyanheads/mcp-ts-core/mirror';
-import { advisoryNarrativeText, labelColumns } from './normalize.js';
+import { advisoryIdDate, advisoryNarrativeText, labelColumns } from './normalize.js';
 
 /** The MirrorService-owned primary table. */
 export const ADVISORIES_TABLE = 'ics_advisories';
@@ -141,18 +141,27 @@ const StoredNarrativeSchema = z.object({
 /** Page by immutable rowid to bound temporary memory during a migration. */
 function backfillDocuments(
   handle: SqliteHandle,
-  update: (rowid: number, document: unknown) => void,
+  update: (
+    rowid: number,
+    document: unknown,
+    row: { advisoryId: string; published: string | null },
+  ) => void,
 ) {
-  const read = handle.prepare<{ rowid: number; document: string }>(`
-SELECT rowid, document FROM ${ADVISORIES_TABLE}
+  const read = handle.prepare<{
+    rowid: number;
+    advisoryId: string;
+    published: string | null;
+    document: string;
+  }>(`
+SELECT rowid, advisoryId, published, document FROM ${ADVISORIES_TABLE}
 WHERE rowid > ? AND document IS NOT NULL ORDER BY rowid LIMIT 100
 `);
   let cursor = 0;
   for (;;) {
     const rows = read.all(cursor);
     if (!rows.length) break;
-    for (const { rowid, document } of rows) {
-      update(rowid, JSON.parse(document));
+    for (const { rowid, advisoryId, published, document } of rows) {
+      update(rowid, JSON.parse(document), { advisoryId, published });
       cursor = rowid;
     }
   }
@@ -221,6 +230,63 @@ const labelSearch: Migration = {
 };
 
 /**
+ * Move CISA's release date (from the advisory ID) into `published` and preserve
+ * CSAF `tracking.initial_release_date` in `initialReleaseDate`, backfilling
+ * both columns and `document.advisory` offline in one transaction without
+ * rebuilding FTS or bumping `INGEST_CONTENT_VERSION`.
+ */
+const publishedReleaseDate: Migration = {
+  version: 6,
+  up(handle): void {
+    const columns = handle
+      .prepare<{ name: string }>(`PRAGMA table_info(${ADVISORIES_TABLE})`)
+      .all();
+    // Fresh stores already declare initialReleaseDate from open DDL.
+    if (columns.some(({ name }) => name === 'initialReleaseDate')) return;
+    handle.exec(`ALTER TABLE ${ADVISORIES_TABLE} ADD COLUMN initialReleaseDate TEXT`);
+    const writeWithDoc = handle.prepare(
+      `UPDATE ${ADVISORIES_TABLE} SET initialReleaseDate = ?, published = ?, document = ? WHERE rowid = ?`,
+    );
+    const writeColumnsOnly = handle.prepare(
+      `UPDATE ${ADVISORIES_TABLE} SET initialReleaseDate = ?, published = ? WHERE rowid = ?`,
+    );
+    backfillDocuments(handle, (rowid, doc, row) => {
+      const record =
+        typeof doc === 'object' && doc !== null ? (doc as Record<string, unknown>) : undefined;
+      const advisory =
+        record && typeof record.advisory === 'object' && record.advisory !== null
+          ? (record.advisory as Record<string, unknown>)
+          : undefined;
+      const initialReleaseDate =
+        (typeof advisory?.published === 'string' ? advisory.published : undefined) ??
+        row.published ??
+        '';
+      const published = advisoryIdDate(row.advisoryId) ?? initialReleaseDate;
+      if (advisory) {
+        advisory.initialReleaseDate = initialReleaseDate;
+        advisory.published = published;
+        writeWithDoc.run(initialReleaseDate, published, JSON.stringify(record), rowid);
+      } else {
+        writeColumnsOnly.run(initialReleaseDate, published, rowid);
+      }
+    });
+    const nullDocRows = handle
+      .prepare<{ rowid: number; advisoryId: string; published: string | null }>(
+        `SELECT rowid, advisoryId, published FROM ${ADVISORIES_TABLE} WHERE document IS NULL`,
+      )
+      .all();
+    for (const { rowid, advisoryId, published } of nullDocRows) {
+      const initialReleaseDate = published ?? '';
+      writeColumnsOnly.run(
+        initialReleaseDate,
+        advisoryIdDate(advisoryId) ?? initialReleaseDate,
+        rowid,
+      );
+    }
+  },
+};
+
+/**
  * The store spec. `version` must cover the highest migration: the runner applies
  * only a migration with `stored < migration.version <= version`, so an entry
  * added without raising it never runs, on a fresh database or an existing one.
@@ -234,7 +300,7 @@ export function advisoryStoreSpec(path: string): SqliteMirrorStoreSpec {
     path,
     table: ADVISORIES_TABLE,
     primaryKey: 'advisoryId',
-    version: 5,
+    version: 6,
     columns: {
       advisoryId: 'TEXT',
       series: 'TEXT',
@@ -256,6 +322,7 @@ export function advisoryStoreSpec(path: string): SqliteMirrorStoreSpec {
       sectorsText: 'TEXT',
       sectorsRaw: 'TEXT',
       published: 'TEXT',
+      initialReleaseDate: 'TEXT',
       revised: 'TEXT',
       revision: 'TEXT',
       publisherCategory: 'TEXT',
@@ -274,6 +341,13 @@ export function advisoryStoreSpec(path: string): SqliteMirrorStoreSpec {
       { columns: ['publisherCategory'] },
       { columns: ['sourcePath'] },
     ],
-    migrations: [auxiliaryTables, cweJunction, vendorAdvisorySearch, narrativeSearch, labelSearch],
+    migrations: [
+      auxiliaryTables,
+      cweJunction,
+      vendorAdvisorySearch,
+      narrativeSearch,
+      labelSearch,
+      publishedReleaseDate,
+    ],
   };
 }

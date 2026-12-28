@@ -24,8 +24,9 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { serviceUnavailable, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { logger, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { foldLabel, labelNeedle, rankLabels } from '@/services/label-search.js';
-import { assertSearchTextLength } from '@/services/search-text.js';
+import { assertSearchTextLength, wordNumberVariants } from '@/services/search-text.js';
 import { assertNotHtml, fetchUpstream, readUpstreamText } from '@/services/upstream-http.js';
+import { getKevHistory } from './kev-history-service.js';
 import { daysBetween, type RawKevRecord, toKevRecord } from './parse.js';
 import type {
   KevCatalogState,
@@ -45,6 +46,8 @@ const FEED_MAX_BYTES = 64 * 1024 * 1024;
 
 /** Filters accepted by {@link KevCatalogService.search}. All AND together. */
 export interface KevSearchFilters {
+  changedFrom?: string | undefined;
+  changedTo?: string | undefined;
   cveIdPrefix?: string | undefined;
   cwe?: string | undefined;
   dateAddedFrom?: string | undefined;
@@ -200,14 +203,163 @@ export function queryTokens(query: string): NameQuery {
   return { tokens, dropped };
 }
 
+const UNICODE_LOWER = /\p{Ll}/u;
+const UNICODE_UPPER = /\p{Lu}/u;
+const COMBINING_MARK = /\p{M}/u;
+
+/**
+ * Find UTF-16 indices of internal CamelCase boundaries in `value` before folding:
+ * lower-to-upper (`iOS`, `OpenSSL`, `StraßeApp`) and acronym-to-capitalized-word
+ * (`HTTPServer`, `APIs`, `VMware`, `IPv4`, `SMBv3`). Combining marks stay attached
+ * to their preceding base character. Strictly linear in `value.length`.
+ */
+function camelCaseBoundaries(value: string): { asciiOnly: boolean; boundaries: number[] } {
+  const boundaries: number[] = [];
+  let asciiOnly = true;
+  let prevPrev: 'L' | 'U' | 'O' = 'O';
+  let prev: 'L' | 'U' | 'O' = 'O';
+  let prevStart = 0;
+
+  for (let i = 0; i < value.length; ) {
+    const cp = value.codePointAt(i) ?? 0;
+    const step = cp > 0xffff ? 2 : 1;
+    let kind: 'L' | 'U' | 'O' | 'M';
+    if (cp < 128) {
+      if (cp >= 97 && cp <= 122) kind = 'L';
+      else if (cp >= 65 && cp <= 90) kind = 'U';
+      else kind = 'O';
+    } else {
+      asciiOnly = false;
+      const ch = value.slice(i, i + step);
+      if (COMBINING_MARK.test(ch)) kind = 'M';
+      else if (UNICODE_LOWER.test(ch)) kind = 'L';
+      else if (UNICODE_UPPER.test(ch)) kind = 'U';
+      else kind = 'O';
+    }
+
+    if (kind !== 'M') {
+      if (prev === 'L' && kind === 'U') {
+        boundaries.push(i);
+      } else if (prevPrev === 'U' && prev === 'U' && kind === 'L') {
+        boundaries.push(prevStart);
+      }
+      prevPrev = prev;
+      prev = kind;
+      prevStart = i;
+    }
+    i += step;
+  }
+  return { asciiOnly, boundaries };
+}
+
+const isAsciiAlnum = (code: number): boolean =>
+  (code >= 97 && code <= 122) || (code >= 48 && code <= 57);
+
+/** Record cumulative 1–3-char prefixes starting at `pos` within the folded word in `hay`. */
+function addShortPrefixes(hay: string, pos: number, out: Set<string>): void {
+  const end = Math.min(pos + 3, hay.length);
+  for (let j = pos; j < end; j++) {
+    if (!isAsciiAlnum(hay.charCodeAt(j))) break;
+    out.add(hay.slice(pos, j + 1));
+  }
+}
+
+interface IndexedHaystack {
+  hay: string;
+  shortPrefixes: Set<string>;
+  words: Set<string>;
+}
+
+/**
+ * Fold a haystack once while tracking whole folded words and, when short tokens
+ * are queried, cumulative boundary prefixes (every word start plus every internal
+ * CamelCase suffix, preserving full folded words across boundaries). Strictly
+ * linear in `haystack.length`.
+ */
+function indexHaystack(haystack: string, needShortStarts: boolean): IndexedHaystack {
+  let hay: string;
+  let camelOffsets: number[] = [];
+
+  if (!needShortStarts) {
+    hay = normalizeText(haystack);
+  } else {
+    const { asciiOnly, boundaries } = camelCaseBoundaries(haystack);
+    if (boundaries.length === 0) {
+      hay = asciiOnly
+        ? haystack.toLowerCase().replace(/[^a-z0-9\s]/g, ' ')
+        : normalizeText(haystack);
+    } else if (asciiOnly) {
+      // Pure ASCII lowercase + non-alnum replacement is 1-to-1 in UTF-16 length.
+      hay = haystack.toLowerCase().replace(/[^a-z0-9\s]/g, ' ');
+      camelOffsets = boundaries;
+    } else {
+      const parts: string[] = [];
+      let start = 0;
+      let offset = 0;
+      for (const boundary of boundaries) {
+        const part = normalizeText(haystack.slice(start, boundary));
+        parts.push(part);
+        offset += part.length;
+        camelOffsets.push(offset);
+        start = boundary;
+      }
+      parts.push(normalizeText(haystack.slice(start)));
+      hay = parts.join('');
+    }
+  }
+
+  const words = new Set<string>();
+  const shortPrefixes = new Set<string>();
+  let wordStart = -1;
+  for (let i = 0; i <= hay.length; i++) {
+    const alnum = i < hay.length && isAsciiAlnum(hay.charCodeAt(i));
+    if (alnum && wordStart === -1) {
+      wordStart = i;
+      if (needShortStarts) addShortPrefixes(hay, i, shortPrefixes);
+    } else if (!alnum && wordStart !== -1) {
+      words.add(hay.slice(wordStart, i));
+      wordStart = -1;
+    }
+  }
+  if (needShortStarts) {
+    for (const pos of camelOffsets) addShortPrefixes(hay, pos, shortPrefixes);
+  }
+  return { hay, shortPrefixes, words };
+}
+
+interface TokenMatcher {
+  other: string | undefined;
+  short: boolean;
+  token: string;
+}
+
+function compileTokenMatchers(tokens: readonly string[]): TokenMatcher[] {
+  return tokens.map((token) => {
+    const variants = wordNumberVariants(token);
+    const other = variants.length > 1 ? variants.find((form) => form !== token) : undefined;
+    return { token, short: token.length <= 3, other };
+  });
+}
+
+function matchesCompiledTokens(haystack: string, matchers: readonly TokenMatcher[]): boolean {
+  const needShortStarts = matchers.some((m) => m.short);
+  const { hay, shortPrefixes, words } = indexHaystack(haystack, needShortStarts);
+  return matchers.every(
+    ({ token, short, other }) =>
+      (short ? shortPrefixes.has(token) : hay.includes(token)) ||
+      (other !== undefined && words.has(other)),
+  );
+}
+
 /**
  * Strict token match — every query token must appear in the haystack. No fuzzy
  * fallback: an LLM caller does not need typo tolerance, and a wrong KEV record is
- * worse than a miss.
+ * worse than a miss. Tokens of `<= 3` characters match only at the start of a
+ * folded word or an internal CamelCase suffix; tokens of `>= 4` characters match
+ * anywhere. A paired singular/plural form matches as a whole folded word only.
  */
-function matchesTokens(haystack: string, tokens: string[]): boolean {
-  const hay = normalizeText(haystack);
-  return tokens.every((token) => hay.includes(token));
+export function matchesTokens(haystack: string, tokens: readonly string[]): boolean {
+  return matchesCompiledTokens(haystack, compileTokenMatchers(tokens));
 }
 
 export class KevCatalogService {
@@ -276,6 +428,7 @@ export class KevCatalogService {
       dateReleased: this.current?.dateReleased ?? null,
       count: this.current?.count ?? null,
       kevFreshness: this.kevFreshness,
+      kevHistory: getKevHistory().meta(),
       lastCheckedAt: this.lastCheckedAt ?? null,
       lastModified: this.current?.lastModified ?? null,
       refreshCron: this.options.refreshCron,
@@ -321,6 +474,11 @@ export class KevCatalogService {
    * entries it matches on its own, and how many fail it and nothing else — the
    * entries dropping it would restore. Backs the zero-hit notice, which asks for
    * it only after a search came back empty.
+   *
+   * When both `changedFrom` and `changedTo` are set, a record must carry at
+   * least one single revision inside `[changedFrom, changedTo]` to pass both
+   * bounds together, whereas dropping `changedFrom` keeps `changedTo` alone and
+   * vice versa.
    */
   async filterCounts(
     filters: KevSearchFilters,
@@ -328,32 +486,90 @@ export class KevCatalogService {
     held?: KevSnapshot,
   ): Promise<KevFilterCount[]> {
     const snapshot = held ?? (await this.snapshot(ctx));
-    const scored = this.predicates(filters, this.asOf()).map(([filter, test]) => ({
+    const { changedFrom, changedTo } = filters;
+
+    if (!changedFrom || !changedTo) {
+      const scored = this.predicates(filters, this.asOf()).map(([filter, test]) => ({
+        filter,
+        test,
+        alone: 0,
+        restoredByDropping: 0,
+      }));
+
+      for (const record of snapshot.records) {
+        let failures = 0;
+        let failed: (typeof scored)[number] | undefined;
+        for (const entry of scored) {
+          if (entry.test(record)) {
+            entry.alone += 1;
+          } else {
+            failures += 1;
+            failed = entry;
+          }
+        }
+        if (failures === 1 && failed) failed.restoredByDropping += 1;
+      }
+
+      return scored.map(({ filter, alone, restoredByDropping }) => ({
+        filter,
+        alone,
+        restoredByDropping,
+      }));
+    }
+
+    const otherFilters: KevSearchFilters = {
+      ...filters,
+      changedFrom: undefined,
+      changedTo: undefined,
+    };
+    const otherScored = this.predicates(otherFilters, this.asOf()).map(([filter, test]) => ({
       filter,
       test,
       alone: 0,
       restoredByDropping: 0,
     }));
+    const history = getKevHistory();
+    let fromAlone = 0;
+    let fromRestored = 0;
+    let toAlone = 0;
+    let toRestored = 0;
 
     for (const record of snapshot.records) {
-      let failures = 0;
-      let failed: (typeof scored)[number] | undefined;
-      for (const entry of scored) {
+      let otherFailures = 0;
+      let failedOther: (typeof otherScored)[number] | undefined;
+      for (const entry of otherScored) {
         if (entry.test(record)) {
           entry.alone += 1;
         } else {
-          failures += 1;
-          failed = entry;
+          otherFailures += 1;
+          failedOther = entry;
         }
       }
-      if (failures === 1 && failed) failed.restoredByDropping += 1;
+
+      const inBoth = history.hasRevisionInRange(record.cveId, changedFrom, changedTo);
+      const inFrom = inBoth || history.hasRevisionInRange(record.cveId, changedFrom, undefined);
+      const inTo = inBoth || history.hasRevisionInRange(record.cveId, undefined, changedTo);
+
+      if (inFrom) fromAlone += 1;
+      if (inTo) toAlone += 1;
+
+      if (otherFailures === 0 && !inBoth) {
+        if (inTo) fromRestored += 1;
+        if (inFrom) toRestored += 1;
+      } else if (otherFailures === 1 && inBoth && failedOther) {
+        failedOther.restoredByDropping += 1;
+      }
     }
 
-    return scored.map(({ filter, alone, restoredByDropping }) => ({
-      filter,
-      alone,
-      restoredByDropping,
-    }));
+    return [
+      ...otherScored.map(({ filter, alone, restoredByDropping }) => ({
+        filter,
+        alone,
+        restoredByDropping,
+      })),
+      { filter: 'changedFrom', alone: fromAlone, restoredByDropping: fromRestored },
+      { filter: 'changedTo', alone: toAlone, restoredByDropping: toRestored },
+    ];
   }
 
   /** Rank exact vendor or product labels for a zero-hit filter, using the other filters' intersection when it has entries. */
@@ -363,7 +579,11 @@ export class KevCatalogService {
     filters: KevSearchFilters,
     snapshot: KevSnapshot,
     asOf: string,
-  ): { scope: 'catalog' | 'filtered'; labels: Array<{ label: string; count: number }> } {
+  ): {
+    scope: 'catalog' | 'filtered';
+    labels: Array<{ label: string; count: number }>;
+    total: number;
+  } {
     const others = this.predicates(filters, asOf).filter(([key]) => key !== field);
     const filtered = others.length
       ? snapshot.records.filter((record) => others.every(([, test]) => test(record)))
@@ -375,8 +595,8 @@ export class KevCatalogService {
       const label = record[field];
       counts.set(label, (counts.get(label) ?? 0) + 1);
     }
-    const labels = rankLabels(value, counts, normalizedTokens);
-    return { scope, labels };
+    const { labels, total } = rankLabels(value, counts, normalizedTokens);
+    return { scope, labels, total };
   }
 
   /** The most recently added entries — backs the `cisa://kev/{cveId}` resource listing. */
@@ -459,6 +679,8 @@ export class KevCatalogService {
       cveIdPrefix,
       dateAddedFrom,
       dateAddedTo,
+      changedFrom,
+      changedTo,
       dueBefore,
       dueAfter,
       overdue,
@@ -480,10 +702,11 @@ export class KevCatalogService {
       predicates.push(['product', (record) => foldLabel(record.product).includes(needle)]);
     }
     if (nameContains) {
-      const { tokens } = queryTokens(nameContains);
+      const matchers = compileTokenMatchers(queryTokens(nameContains).tokens);
       predicates.push([
         'nameContains',
-        (record) => matchesTokens(`${record.vulnerabilityName} ${record.shortDescription}`, tokens),
+        (record) =>
+          matchesCompiledTokens(`${record.vulnerabilityName} ${record.shortDescription}`, matchers),
       ]);
     }
     if (cwe) predicates.push(['cwe', (record) => record.cwes.includes(cwe)]);
@@ -493,6 +716,14 @@ export class KevCatalogService {
     if (dateAddedFrom)
       predicates.push(['dateAddedFrom', (record) => record.dateAdded >= dateAddedFrom]);
     if (dateAddedTo) predicates.push(['dateAddedTo', (record) => record.dateAdded <= dateAddedTo]);
+    if (changedFrom || changedTo) {
+      const history = getKevHistory();
+      const key: KevFilterKey = changedFrom ? 'changedFrom' : 'changedTo';
+      predicates.push([
+        key,
+        (record) => history.hasRevisionInRange(record.cveId, changedFrom, changedTo),
+      ]);
+    }
     if (dueBefore) predicates.push(['dueBefore', (record) => record.dueDate <= dueBefore]);
     if (dueAfter) predicates.push(['dueAfter', (record) => record.dueDate >= dueAfter]);
     if (overdue !== undefined) {

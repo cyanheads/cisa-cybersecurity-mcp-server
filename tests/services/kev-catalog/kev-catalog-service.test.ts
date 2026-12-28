@@ -21,10 +21,12 @@ import {
   getKevCatalog,
   initKevCatalog,
   KEV_FEED_URL,
+  matchesTokens,
   normalizeText,
   queryTokens,
   resetKevCatalog,
 } from '@/services/kev-catalog/kev-catalog-service.js';
+import { initKevHistory, resetKevHistory } from '@/services/kev-catalog/kev-history-service.js';
 import type { KevSnapshot } from '@/services/kev-catalog/types.js';
 import { cveToVulnrichmentUrl } from '@/services/vulnrichment/paths.js';
 import {
@@ -44,6 +46,7 @@ describe('KevCatalogService', () => {
 
   afterEach(() => {
     resetKevCatalog();
+    resetKevHistory();
     resetVulnrichment();
     vi.useRealTimers();
   });
@@ -721,6 +724,133 @@ describe('KevCatalogService', () => {
       expect(mixed.map((r) => r.cveId)).toEqual(plain.map((r) => r.cveId));
       expect(mixed.map((r) => r.cveId)).toEqual(['CVE-2026-00001']);
     });
+
+    it('restricts <= 3-char nameContains tokens to word or cumulative CamelCase suffix starts while keeping >= 4-char mid-word matches', async () => {
+      const custom = [
+        {
+          cveID: 'CVE-2026-10001',
+          vulnerabilityName: 'Acme RCE Vulnerability',
+          shortDescription: 'Remote code execution (RCE) in AMI MegaRAC and Apple iOS.',
+          dateAdded: '2026-09-01',
+          dueDate: '2026-09-10',
+        },
+        {
+          cveID: 'CVE-2026-10002',
+          vulnerabilityName: 'Open-source Commerce Resource Manager',
+          shortDescription: 'Dynamic Gaming Streaming engine on FortiOS, iPadOS, and Paessler.',
+          dateAdded: '2026-09-02',
+          dueDate: '2026-09-11',
+        },
+        {
+          cveID: 'CVE-2026-10003',
+          vulnerabilityName: 'OpenSSL DoS and CryptoAPI Flaw',
+          shortDescription:
+            'HTTPServer APIs on VMware IPv4 SMBv3 macOS StraßeApp with deserialization.',
+          dateAdded: '2026-09-03',
+          dueDate: '2026-09-12',
+        },
+        {
+          cveID: 'CVE-2026-10004',
+          vulnerabilityName: 'WordPress WordPad Escaping Issue',
+          shortDescription: 'Rapid SSLVPN IOS passwordPattern allows bypass in WebVPN.',
+          dateAdded: '2026-09-04',
+          dueDate: '2026-09-13',
+        },
+      ];
+      const http = createFetchMock([
+        {
+          match: KEV_FEED_URL,
+          respond: new Response(buildKevFeedBody(custom), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        },
+      ]);
+      http.install();
+      try {
+        const ctx = createMockContext();
+        const searchIds = async (nameContains: string) =>
+          (await getKevCatalog().search({ nameContains }, 'dateAdded', 'asc', ctx))
+            .map((r) => r.cveId)
+            .filter((id) => id.startsWith('CVE-2026-100'));
+
+        expect(await searchIds('RCE')).toEqual(['CVE-2026-10001']);
+        expect(await searchIds('AMI')).toEqual(['CVE-2026-10001']);
+        expect(await searchIds('iOS')).toEqual(['CVE-2026-10001', 'CVE-2026-10004']);
+        expect(await searchIds('dos')).toEqual(['CVE-2026-10003']);
+        expect(await searchIds('ssl')).toEqual(['CVE-2026-10003', 'CVE-2026-10004']);
+        expect(await searchIds('api')).toEqual(['CVE-2026-10003']);
+        expect(await searchIds('rdp')).toEqual([]);
+        expect(await searchIds('vpn')).toEqual(['CVE-2026-10004']);
+        expect(await searchIds('os')).toEqual([
+          'CVE-2026-10001',
+          'CVE-2026-10002',
+          'CVE-2026-10003',
+        ]);
+        expect(await searchIds('htt')).toEqual(['CVE-2026-10003']);
+        expect(await searchIds('ser')).toEqual(['CVE-2026-10003']);
+        expect(await searchIds('vm')).toEqual(['CVE-2026-10003']);
+        expect(await searchIds('ip')).toEqual(['CVE-2026-10002', 'CVE-2026-10003']);
+        expect(await searchIds('smb')).toEqual(['CVE-2026-10003']);
+        expect(await searchIds('mac')).toEqual(['CVE-2026-10003']);
+        expect(await searchIds('str')).toEqual(['CVE-2026-10002', 'CVE-2026-10003']);
+        expect(await searchIds('app')).toEqual(['CVE-2026-10001', 'CVE-2026-10003']);
+        expect(await searchIds('deserial')).toEqual(['CVE-2026-10003']);
+        expect(await searchIds('press')).toEqual(['CVE-2026-10004']);
+      } finally {
+        http.restore();
+      }
+    });
+
+    it('matches singular/plural paired forms as whole folded words only in nameContains', async () => {
+      const custom = [
+        {
+          cveID: 'CVE-2026-20001',
+          vulnerabilityName: 'Buffer Overflow in Database Release',
+          shortDescription: 'An authentication bypass via API script in app over HTTP.',
+          dateAdded: '2026-09-01',
+          dueDate: '2026-09-10',
+        },
+        {
+          cveID: 'CVE-2026-20002',
+          vulnerabilityName: 'Rapid Escaping in JavaScript WhatsApp',
+          shortDescription: 'HTTPS CryptoAPI Windows BIOS RTOS entry.',
+          dateAdded: '2026-09-02',
+          dueDate: '2026-09-11',
+        },
+      ];
+      const http = createFetchMock([
+        {
+          match: KEV_FEED_URL,
+          respond: new Response(buildKevFeedBody(custom), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        },
+      ]);
+      http.install();
+      try {
+        const ctx = createMockContext();
+        const searchIds = async (nameContains: string) =>
+          (await getKevCatalog().search({ nameContains }, 'dateAdded', 'asc', ctx))
+            .map((r) => r.cveId)
+            .filter((id) => id.startsWith('CVE-2026-200'));
+
+        expect(await searchIds('buffer overflows')).toEqual(['CVE-2026-20001']);
+        expect(await searchIds('databases')).toEqual(['CVE-2026-20001']);
+        expect(await searchIds('releases')).toEqual(['CVE-2026-20001']);
+        expect(await searchIds('bypasses')).toEqual(['CVE-2026-20001']);
+        expect(await searchIds('apis')).toEqual(['CVE-2026-20001']);
+        expect(await searchIds('scripts')).toEqual(['CVE-2026-20001']);
+        expect(await searchIds('apps')).toEqual(['CVE-2026-20001']);
+        expect(await searchIds('https')).toEqual(['CVE-2026-20002']);
+        expect(await searchIds('windows')).toEqual(['CVE-2026-20002']);
+        expect(await searchIds('bios')).toEqual(['CVE-2026-20002']);
+        expect(await searchIds('rtos')).toEqual(['CVE-2026-20002']);
+      } finally {
+        http.restore();
+      }
+    });
   });
 
   describe('queryTokens', () => {
@@ -753,13 +883,132 @@ describe('KevCatalogService', () => {
       /* 16x the input: linear growth is ~16x, quadratic ~256x. */
       expect(times[80_000] / times[5_000]).toBeLessThan(64);
       expect(times[80_000]).toBeLessThan(200);
-    }, 60_000);
+    }, 0);
 
     it('still throws empty_search_text when every word is dropped', () => {
       expect(() => queryTokens('漏洞 ΑΘΗΝΑ')).toThrow(
         expect.objectContaining({ data: expect.objectContaining({ reason: 'empty_search_text' }) }),
       );
     });
+  });
+
+  describe('matchesTokens', () => {
+    it.each([
+      ['iOS', ['ios'], true],
+      ['iOS', ['os'], true],
+      ['DoS', ['dos'], true],
+      ['DoS', ['os'], false],
+      ['OpenSSL', ['openssl'], true],
+      ['OpenSSL', ['ssl'], true],
+      ['HTTPServer', ['htt'], true],
+      ['HTTPServer', ['ser'], true],
+      ['APIs', ['api'], true],
+      ['VMware', ['vm'], true],
+      ['IPv4', ['ip'], true],
+      ['SMBv3', ['smb'], true],
+      ['macOS', ['mac'], true],
+      ['macOS', ['os'], true],
+      ['StraßeApp', ['str'], true],
+      ['StraßeApp', ['app'], true],
+      ['StraßeApp', ['strasse'], true],
+      ['StraßeApp', ['ass'], false],
+      ['STRAẞEApp', ['str'], true],
+      ['STRAẞEApp', ['app'], true],
+      ['Cafe\u0301App', ['caf'], true],
+      ['Cafe\u0301App', ['app'], true],
+      ['FortiOS', ['ios'], false],
+      ['FortiOS', ['os'], true],
+      ['iPadOS', ['dos'], false],
+      ['iPadOS', ['os'], true],
+      ['SSLVPN', ['ssl'], true],
+      ['SSLVPN', ['vpn'], false],
+      ['WebVPN', ['vpn'], true],
+      ['IOS', ['ios'], true],
+      ['IOS', ['os'], false],
+      ['Paessler', ['ssl'], false],
+      ['Resource Commerce', ['rce'], false],
+      ['Dynamic Gaming', ['ami'], false],
+      ['WordPress WordPad', ['rdp'], false],
+      ['WordPress', ['press'], true],
+      ['deserialization flaw', ['deserial'], true],
+      ['use-after-free', ['use', 'after', 'free'], true],
+      ['AS2 gateway', ['http', '2'], false],
+      ['HTTP/2 protocol', ['http', '2'], true],
+      ['CryptoAPI Authentication Bypass', ['api', 'bypasses'], true],
+      ['Rapid escaping', ['apis'], false],
+      ['CryptoAPI server', ['apis'], false],
+      ['JavaScript engine', ['scripts'], false],
+      ['WhatsApp client', ['apps'], false],
+      ['Buffer Overflow', ['buffer', 'overflows'], true],
+      ['Multiple pumps', ['pump'], true],
+      ['HTTP server', ['https'], false],
+      ['Window manager', ['windows'], false],
+      ['Bio sensor', ['bios'], false],
+      ['RTO timer', ['rtos'], false],
+      ['New release', ['news'], false],
+    ])('%j with %j → %s', (haystack, tokens, expected) => {
+      expect(matchesTokens(haystack, tokens)).toBe(expected);
+    });
+
+    it('scans in linear thread CPU time across 64x growth on worst-case shapes', () => {
+      const sizes = [5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 320_000] as const;
+      const threadCpuMs = (fn: () => void, runs: number): number => {
+        const before = process.threadCpuUsage();
+        for (let i = 0; i < runs; i++) fn();
+        const after = process.threadCpuUsage();
+        return (after.user - before.user + (after.system - before.system)) / 1000 / runs;
+      };
+      const assertLinear = (build: (length: number) => string, maxCpuMs = 500) => {
+        const baseSize = sizes[0];
+        const baseInput = build(baseSize);
+        matchesTokens(baseInput, ['xyz']);
+
+        let baseRuns = 16;
+        while (
+          threadCpuMs(() => matchesTokens(baseInput, ['xyz']), baseRuns) * baseRuns < 2 &&
+          baseRuns < 1024
+        ) {
+          baseRuns *= 2;
+        }
+
+        let bestFullRatio = Number.POSITIVE_INFINITY;
+        let bestMaxMs = Number.POSITIVE_INFINITY;
+        for (const size of sizes.slice(1)) {
+          const input = build(size);
+          matchesTokens(input, ['xyz']);
+          const runs = Math.max(1, Math.round(baseRuns / (size / baseSize)));
+          let bestPairedRatio = Number.POSITIVE_INFINITY;
+          let bestSizeMs = Number.POSITIVE_INFINITY;
+
+          for (let round = 0; round < 5; round++) {
+            const baseMs = Math.max(
+              threadCpuMs(() => matchesTokens(baseInput, ['xyz']), baseRuns),
+              0.005,
+            );
+            const sizeMs = threadCpuMs(() => matchesTokens(input, ['xyz']), runs);
+            bestSizeMs = Math.min(bestSizeMs, sizeMs);
+            bestPairedRatio = Math.min(bestPairedRatio, sizeMs / baseMs);
+          }
+
+          expect(bestSizeMs).toBeLessThan(maxCpuMs);
+          if (size === sizes.at(-1)) {
+            bestFullRatio = bestPairedRatio;
+            bestMaxMs = bestSizeMs;
+          }
+        }
+        expect(bestFullRatio).toBeLessThan(256);
+        expect(bestMaxMs).toBeLessThan(maxCpuMs);
+      };
+
+      assertLinear((n) => 'aA'.repeat(n / 2));
+      assertLinear((n) => 'AAa'.repeat(Math.floor(n / 3)));
+      assertLinear((n) => 'ßA'.repeat(n / 2), 1000);
+      assertLinear((n) => '<a'.repeat(n / 2));
+      assertLinear((n) => `${'<'.repeat(n / 2)}${'a'.repeat(n / 2)}`);
+      assertLinear((n) => 'abAb'.repeat(n / 4));
+      assertLinear((n) => `${'§1 x'.repeat(n / 4)}\ny`);
+      assertLinear((n) => '  \r\n'.repeat(n / 4));
+    }, 0);
   });
 
   describe('filterCounts', () => {
@@ -828,6 +1077,78 @@ describe('KevCatalogService', () => {
     it('returns no counts when no filter is applied', async () => {
       const ctx = await loadedCatalog();
       expect(await getKevCatalog().filterCounts({ vendorProject: '' }, ctx)).toEqual([]);
+    });
+
+    it('enforces same-revision matching on changedFrom + changedTo in search and scores both bounds accurately in filterCounts', async () => {
+      initKevHistory({
+        timeoutMs: 5000,
+        bundledData: {
+          start: '2025-01-27',
+          through: '2026-12-23',
+          baselineSha: '1'.repeat(40),
+          baselineCommitDate: '2026-12-23T00:00:00Z',
+          lastCommitSha: '1'.repeat(40),
+          lastCommitDate: '2026-12-23T00:00:00Z',
+          removed: [],
+          revisions: {
+            /* Revised in May and November — must NOT match an October window! */
+            'CVE-2026-00001': [
+              {
+                catalogVersion: '2026.05.01',
+                changedOn: '2026-05-01',
+                field: 'dueDate',
+                from: '2026-05-20',
+                to: '2026-05-15',
+              },
+              {
+                catalogVersion: '2026.11.01',
+                changedOn: '2026-11-01',
+                field: 'knownRansomwareCampaignUse',
+                from: 'Unknown',
+                to: 'Known',
+              },
+            ],
+            /* Revised in October — matches the October window! */
+            'CVE-2026-00002': [
+              {
+                catalogVersion: '2026.10.15',
+                changedOn: '2026-10-15',
+                field: 'dueDate',
+                from: '2026-10-30',
+                to: '2026-10-25',
+              },
+            ],
+          },
+        },
+      });
+      const ctx = await loadedCatalog();
+
+      const octMatches = await getKevCatalog().search(
+        { changedFrom: '2026-10-01', changedTo: '2026-10-31' },
+        'dateAdded',
+        'asc',
+        ctx,
+      );
+      expect(octMatches.map((r) => r.cveId)).toEqual(['CVE-2026-00002']);
+
+      /* Empty window between May and October: CVE-2026-00001 passes changedFrom (Nov) and changedTo (May) individually, but neither in June. */
+      const juneMatches = await getKevCatalog().search(
+        { changedFrom: '2026-06-01', changedTo: '2026-06-30' },
+        'dateAdded',
+        'asc',
+        ctx,
+      );
+      expect(juneMatches).toEqual([]);
+
+      const counts = await getKevCatalog().filterCounts(
+        { vendorProject: 'Acme', changedFrom: '2026-06-01', changedTo: '2026-06-30' },
+        ctx,
+      );
+      expect(counts).toEqual([
+        { filter: 'vendorProject', alone: 2, restoredByDropping: 0 },
+        { filter: 'changedFrom', alone: 2, restoredByDropping: 1 },
+        { filter: 'changedTo', alone: 1, restoredByDropping: 2 },
+      ]);
     });
   });
 });

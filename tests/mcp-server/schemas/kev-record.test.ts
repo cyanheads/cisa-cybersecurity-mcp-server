@@ -8,12 +8,18 @@
 import { z } from '@cyanheads/mcp-ts-core';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
+import { KevHistorySchema, renderKevHistory } from '@/mcp-server/schemas/kev-history.js';
 import {
+  KEV_SUMMARY_NOTE,
   KevRecordSchema,
+  KevRemovedEntrySchema,
+  KevRevisionSchema,
   renderKevRecord,
+  renderKevRemovedEntry,
   toKevRecordOutput,
   toKevRecordSummary,
   toMissingKevOutput,
+  toRemovedKevOutput,
 } from '@/mcp-server/schemas/kev-record.js';
 import { getAlertsTool } from '@/mcp-server/tools/definitions/get-alerts.tool.js';
 import { searchIcsAdvisoriesTool } from '@/mcp-server/tools/definitions/search-ics-advisories.tool.js';
@@ -24,10 +30,12 @@ import { markdownHtml } from '../../helpers/markdown-html.js';
 
 describe('calendar date input filters', () => {
   const filters = [
-    ...['dateAddedFrom', 'dateAddedTo', 'dueBefore', 'dueAfter'].map((field) => ({
-      schema: searchKevTool.input,
-      field,
-    })),
+    ...['dateAddedFrom', 'dateAddedTo', 'changedFrom', 'changedTo', 'dueBefore', 'dueAfter'].map(
+      (field) => ({
+        schema: searchKevTool.input,
+        field,
+      }),
+    ),
     ...['publishedFrom', 'publishedTo', 'revisedFrom', 'revisedTo'].map((field) => ({
       schema: searchIcsAdvisoriesTool.input,
       field,
@@ -59,7 +67,10 @@ describe('calendar date input filters', () => {
   });
   it('names rejected fields and usable date guidance on both error surfaces', async () => {
     for (const [tool, fields] of [
-      [searchKevTool, ['dateAddedFrom', 'dateAddedTo', 'dueBefore', 'dueAfter']],
+      [
+        searchKevTool,
+        ['dateAddedFrom', 'dateAddedTo', 'changedFrom', 'changedTo', 'dueBefore', 'dueAfter'],
+      ],
       [searchIcsAdvisoriesTool, ['publishedFrom', 'publishedTo', 'revisedFrom', 'revisedTo']],
       [getAlertsTool, ['since']],
     ] as const) {
@@ -104,6 +115,7 @@ const SUMMARY_OMITS = [
   'references',
   'notesCommentary',
   'kevUrl',
+  'revisions',
 ] as const;
 
 const RECORD: KevRecord = {
@@ -315,5 +327,69 @@ describe('renderKevRecord', () => {
       '### CVE-2099-00001',
       '**In KEV:** no — absent from the held snapshot.',
     ]);
+  });
+
+  it('escapes adversarial Markdown inside revisions and renders removed entries faithfully', () => {
+    const revisions = [
+      {
+        catalogVersion: '*2026.01.01*',
+        changedOn: '2026-01-01',
+        field: 'requiredAction' as const,
+        from: 'Run \\bin\\*old* tool',
+        to: 'Run _new_ [guide](https://example.test)',
+      },
+    ];
+    expect(() => KevRevisionSchema.parse(revisions[0])).not.toThrow();
+
+    const output = toKevRecordOutput(RECORD, '2026-09-10', revisions);
+    expect(output.revisions).toEqual(revisions);
+    const html = markdownHtml(renderKevRecord(output).join('\n'));
+    expect(html).toContain('*2026.01.01*');
+    expect(html).toContain('Run \\bin\\*old* tool');
+    expect(html).toContain('Run _new_ [guide](https://example.test)');
+    expect(html).not.toContain('href="https://example.test"');
+
+    const removed = { cveId: 'CVE-2025-6264', removedOn: '2025-10-22', lastDueDate: '2025-11-04' };
+    expect(() => KevRemovedEntrySchema.parse(removed)).not.toThrow();
+    expect(renderKevRemovedEntry(removed)).toBe(
+      '- CVE-2025-6264 — removed 2025-10-22 (last due date: 2025-11-04)',
+    );
+
+    const removedFull = toRemovedKevOutput(removed, revisions);
+    expect(() => KevRecordSchema.parse(removedFull)).not.toThrow();
+    const removedText = renderKevRecord(removedFull).join('\n');
+    expect(removedText).toContain('removed from the catalog on 2025-10-22');
+    expect(removedText).toContain('2025-11-04');
+    expect(removedText).toContain('**Revisions:**');
+
+    const removedSummary = toRemovedKevOutput(removed);
+    expect(removedSummary).toEqual({
+      cveId: 'CVE-2025-6264',
+      inKev: false,
+      removedOn: '2025-10-22',
+      lastDueDate: '2025-11-04',
+    });
+    expect(KEV_SUMMARY_NOTE).toContain('revisions');
+  });
+});
+
+describe('KevHistorySchema & renderKevHistory', () => {
+  it('validates and renders fresh and stale history metadata', () => {
+    const fresh = KevHistorySchema.parse({
+      start: '2025-01-27',
+      through: '2026-12-23',
+      stale: false,
+    });
+    expect(renderKevHistory(fresh)).toBe(
+      '**KEV history:** 2025-01-27 through 2026-12-23, stale: no.',
+    );
+
+    const stale = KevHistorySchema.parse({
+      start: '2025-01-27',
+      through: '2026-12-23',
+      stale: true,
+    });
+    expect(renderKevHistory(stale)).toContain('stale: yes.');
+    expect(renderKevHistory(stale)).toContain('did not complete');
   });
 });

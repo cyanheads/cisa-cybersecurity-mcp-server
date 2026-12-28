@@ -26,6 +26,7 @@ export interface AdvisoryHeader {
   attribution: string;
   csafUrl: string;
   csafVersion: string;
+  initialReleaseDate: string;
   published: string;
   publisherCategory: string;
   publisherName: string;
@@ -201,6 +202,14 @@ export interface AdvisorySearchResult {
   cveCount: number;
   /** The first twenty CVEs, alphabetically; `cveCount` carries the full count. */
   cves: string[];
+  /** Distinct CWE IDs across the advisory. Absent on indexes built before CWE indexing. */
+  cweCount?: number;
+  /**
+   * Up to twenty distinct CWE IDs in ascending numeric order; `cweCount` carries
+   * the full count. Absent on indexes built before CWE indexing.
+   */
+  cwes?: string[];
+  initialReleaseDate: string;
   /**
    * Every CVE the advisory covers that is in the KEV set the search was given —
    * from its complete membership, not the `cves` preview. Absent when no KEV set
@@ -270,8 +279,10 @@ export interface AdvisoryFilterCount {
   filter: AdvisoryFilterKey;
   /** Advisories that fail this filter and pass every other applied one — what dropping it restores. */
   restoredByDropping: number;
-  /** Original labels sharing a whole token, each counted once per advisory. */
+  /** Original labels sharing a whole token (capped at 10), each counted once per advisory. */
   suggestions?: { label: string; count: number }[];
+  /** Total matching labels before capping {@link suggestions}. */
+  suggestionTotal?: number;
 }
 
 /** Counts behind the sector and CVSS coverage disclosures. */
@@ -331,6 +342,14 @@ export const STORE_UNAVAILABLE_REASONS = [
 
 /** One of {@link STORE_UNAVAILABLE_REASONS}. */
 export type StoreUnavailableReason = (typeof STORE_UNAVAILABLE_REASONS)[number];
+
+/** One advisory lookup paired with siblings and index sync metadata from the same SQLite snapshot. */
+export interface AdvisoryReadSnapshot {
+  doc: NormalizedAdvisory | undefined;
+  indexCheckpoint: string | null;
+  indexLastSyncedAt: string | null;
+  siblingIds: string[];
+}
 
 /** What `cisa_list_reference` topic `sources` reports about the mirror tier. */
 export interface CsafMirrorState {

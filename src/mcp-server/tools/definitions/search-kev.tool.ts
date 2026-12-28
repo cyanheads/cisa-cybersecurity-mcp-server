@@ -13,13 +13,16 @@ import {
   READ_INPUT_LIMITS,
 } from '@/mcp-server/read-limits.js';
 import { KevFreshnessSchema, renderKevFreshness } from '@/mcp-server/schemas/kev-freshness.js';
+import { KevHistorySchema, renderKevHistory } from '@/mcp-server/schemas/kev-history.js';
 import {
   CalendarDateInputSchema,
   CveIdPrefixInputSchema,
   CweIdInputSchema,
   KEV_SUMMARY_NOTE,
   KevRecordSchema,
+  KevRemovedEntrySchema,
   renderKevRecord,
+  renderKevRemovedEntry,
   toKevRecordOutput,
   toKevRecordSummary,
 } from '@/mcp-server/schemas/kev-record.js';
@@ -36,16 +39,29 @@ import {
   type KevSearchFilters,
   queryTokens,
 } from '@/services/kev-catalog/kev-catalog-service.js';
-import type { KevRecord, KevSnapshot } from '@/services/kev-catalog/types.js';
-import { labelNeedle } from '@/services/label-search.js';
+import { getKevHistory } from '@/services/kev-catalog/kev-history-service.js';
+import {
+  KEV_HISTORY_START,
+  type KevHistoryMeta,
+  type KevRecord,
+  type KevRemovedEntry,
+  type KevSnapshot,
+} from '@/services/kev-catalog/types.js';
+import { labelNeedle, labelOverflowNotice } from '@/services/label-search.js';
 
 const MAX_PAGE_SIZE = READ_INPUT_LIMITS.cisa_search_kev.cap;
 
 export const searchKevTool = tool('cisa_search_kev', {
   title: 'cisa_search_kev',
   description:
-    'Search the CISA Known Exploited Vulnerabilities catalog across every entry in the cached snapshot. Filter by vendor or product using CISA\'s own labels, by name substring, by CWE, by the date an entry was added, by due date, by overdue status, by ransomware linkage, by the three-day forensic-triage tier, or by which binding operational directive the entry cites. Results are paged and sortable by due date or date added. Use detail "summary" to list and triage entries. If a vendor or product filter matches no entry on its own, look for current label suggestions in the notice. The catalog records additions and carries no per-record modified timestamp, so dateAddedFrom finds newly added entries while due-date revisions cannot be detected from the feed.',
+    'Search the CISA Known Exploited Vulnerabilities catalog across every entry in the cached snapshot. Filter by vendor or product using CISA\'s own labels, by name substring, by CWE, by the date an entry was added, by post-addition revision or removal date, by due date, by overdue status, by ransomware linkage, by the three-day forensic-triage tier, or by which binding operational directive the entry cites. Results are paged and sortable by due date or date added. Use detail "summary" to list and triage entries. If a vendor or product filter matches no entry on its own, look for current label suggestions in the notice. Use dateAddedFrom/dateAddedTo for additions and changedFrom/changedTo for post-addition revisions (dueDate, requiredAction, knownRansomwareCampaignUse, forensicTriage, catalogMembership) and removals tracked since 2025-01-27.',
   annotations: { readOnlyHint: true, idempotentHint: true },
+
+  inputAliases: {
+    vendor: 'vendorProject',
+    productQuery: 'product',
+    cweId: 'cwe',
+  },
 
   input: z.object({
     detail: z
@@ -75,7 +91,7 @@ export const searchKevTool = tool('cisa_search_kev', {
       .min(2)
       .optional()
       .describe(
-        'Strict token match over the vulnerability name and short description: every token must appear. Matching folds case and accents, spells letters such as ß, æ, ø, þ, and ł as ss, ae, o, th, and l, and keeps only the letters a-z and the digits 0-9; a word carrying any other letter or digit, such as one in another script, loses those characters and the response names it, and a value left with none of them is rejected. No fuzzy fallback.',
+        'Strict token match over the vulnerability name and short description: every token must appear. Tokens of 3 or fewer characters match only at the start of a word or an internal CamelCase suffix (for example RCE, iOS, or ssl in OpenSSL); tokens of 4 or more characters match anywhere in a word. ASCII letter words of three or more letters match both singular and plural forms (the paired form matches as a whole word). Matching folds case and accents, spells letters such as ß, æ, ø, þ, and ł as ss, ae, o, th, and l, and keeps only the letters a-z and the digits 0-9; a word carrying any other letter or digit, such as one in another script, loses those characters and the response names it, and a value left with none of them is rejected. No fuzzy fallback.',
       ),
     cwe: CweIdInputSchema.optional().describe(
       'Exact CWE identifier, e.g. CWE-362. Ignores case and surrounding whitespace. Spaces or underscores can replace the hyphen. Entries with no CWEs never match.',
@@ -88,6 +104,12 @@ export const searchKevTool = tool('cisa_search_kev', {
     ),
     dateAddedTo: CalendarDateInputSchema.optional().describe(
       'Latest date added, inclusive, YYYY-MM-DD.',
+    ),
+    changedFrom: CalendarDateInputSchema.optional().describe(
+      'Earliest post-addition revision or removal date, inclusive, YYYY-MM-DD. Tracked from 2025-01-27 via cisagov/kev-data; matches revised current entries and returns date-filtered removed entries alongside results.',
+    ),
+    changedTo: CalendarDateInputSchema.optional().describe(
+      'Latest post-addition revision or removal date, inclusive, YYYY-MM-DD. Tracked from 2025-01-27 via cisagov/kev-data; matches revised current entries and returns date-filtered removed entries alongside results.',
     ),
     dueBefore: CalendarDateInputSchema.optional().describe(
       'Latest due date, inclusive, YYYY-MM-DD.',
@@ -132,6 +154,12 @@ export const searchKevTool = tool('cisa_search_kev', {
 
   output: z.object({
     results: z.array(KevRecordSchema).describe('Matching KEV entries for this page.'),
+    removed: z
+      .array(KevRemovedEntrySchema)
+      .optional()
+      .describe(
+        'CVEs removed from the KEV catalog within the changedFrom/changedTo window, filtered by date only and outside results pagination. Present only when changedFrom or changedTo is set.',
+      ),
     cursor: z
       .string()
       .optional()
@@ -141,6 +169,7 @@ export const searchKevTool = tool('cisa_search_kev', {
 
   enrichment: {
     kevFreshness: KevFreshnessSchema,
+    kevHistory: KevHistorySchema,
     totalCount: z.number().int().describe('Total matches before paging.'),
     truncated: z.boolean().optional().describe('True when the page limit capped this result.'),
     shown: z.number().int().optional().describe('Entries returned on this page.'),
@@ -162,7 +191,9 @@ export const searchKevTool = tool('cisa_search_kev', {
     snapshotCaveat: z
       .string()
       .optional()
-      .describe('Disclosure that additions are queryable but revisions are not detectable.'),
+      .describe(
+        'Clarifies that dateAddedFrom filters catalog additions only and points callers to changedFrom/changedTo for revisions and removals.',
+      ),
     summaryNote: z
       .string()
       .optional()
@@ -173,12 +204,13 @@ export const searchKevTool = tool('cisa_search_kev', {
       .string()
       .optional()
       .describe(
-        'Guidance when nothing matched, when a page was capped, or when nameContains dropped characters it cannot match.',
+        'Guidance when nothing matched, when a page was capped, when changedTo precedes history coverage, or when nameContains dropped characters it cannot match.',
       ),
   },
 
   enrichmentTrailer: {
     kevFreshness: { render: renderKevFreshness },
+    kevHistory: { render: renderKevHistory },
     catalog: { render: renderKevCatalog },
     appliedFilters: { render: renderAppliedFilters },
     notice: { render: renderNotice },
@@ -251,6 +283,12 @@ export const searchKevTool = tool('cisa_search_kev', {
         `dueAfter ${input.dueAfter} is later than dueBefore ${input.dueBefore}.`,
       );
     }
+    if (input.changedFrom && input.changedTo && input.changedFrom > input.changedTo) {
+      throw ctx.fail(
+        'invalid_date_range',
+        `changedFrom ${input.changedFrom} is later than changedTo ${input.changedTo}.`,
+      );
+    }
 
     const filters: KevSearchFilters = {
       vendorProject: input.vendorProject,
@@ -260,6 +298,8 @@ export const searchKevTool = tool('cisa_search_kev', {
       cveIdPrefix: input.cveIdPrefix,
       dateAddedFrom: input.dateAddedFrom,
       dateAddedTo: input.dateAddedTo,
+      changedFrom: input.changedFrom,
+      changedTo: input.changedTo,
       dueBefore: input.dueBefore,
       dueAfter: input.dueAfter,
       overdue: input.overdue,
@@ -295,6 +335,12 @@ export const searchKevTool = tool('cisa_search_kev', {
     const catalog = getKevCatalog();
     const { snapshot, kevFreshness } = await catalog.view(ctx);
     const asOf = catalog.asOf();
+    const history = getKevHistory();
+    const kevHistory = history.meta();
+    const hasChangeWindow = input.changedFrom !== undefined || input.changedTo !== undefined;
+    const removed = hasChangeWindow
+      ? history.removedInRange(input.changedFrom, input.changedTo, snapshot.byId)
+      : undefined;
     const matched = await catalog.search(filters, input.sortBy, input.order, ctx, snapshot);
     const items = matched.slice(offset, offset + limit);
     const hasMore = offset + limit < matched.length;
@@ -311,6 +357,7 @@ export const searchKevTool = tool('cisa_search_kev', {
 
     ctx.enrich({
       kevFreshness,
+      kevHistory,
       catalog: {
         catalogVersion: snapshot.catalogVersion,
         dateReleased: snapshot.dateReleased,
@@ -329,7 +376,7 @@ export const searchKevTool = tool('cisa_search_kev', {
     if (input.dateAddedFrom) {
       ctx.enrich({
         snapshotCaveat:
-          'Additions are queryable by dateAdded. The KEV feed carries no per-record modified timestamp, so an entry whose dueDate or requiredAction changed after it was added is indistinguishable from an unchanged one. This result covers additions in the window, not revisions.',
+          'dateAddedFrom filters catalog additions only. To find entries revised (dueDate, requiredAction, knownRansomwareCampaignUse, forensicTriage, or catalogMembership) or removed after addition, filter by changedFrom and/or changedTo (tracked since 2025-01-27).',
       });
     }
 
@@ -346,7 +393,7 @@ export const searchKevTool = tool('cisa_search_kev', {
     }
     if (matched.length === 0) {
       const counts = await catalog.filterCounts(filters, ctx, snapshot);
-      notices.push(zeroHitNotice(filters, counts, snapshot, asOf));
+      notices.push(zeroHitNotice(filters, counts, snapshot, asOf, kevHistory, removed));
     }
 
     if (hasMore) {
@@ -366,9 +413,18 @@ export const searchKevTool = tool('cisa_search_kev', {
       ctx.enrich.notice(notices.join(' '));
     }
 
-    const project = input.detail === 'summary' ? toKevRecordSummary : toKevRecordOutput;
+    const fullDetail = input.detail === 'full';
     return {
-      results: items.map((record) => project(record, asOf)),
+      results: items.map((record) =>
+        fullDetail
+          ? toKevRecordOutput(
+              record,
+              asOf,
+              history.revisionsInRange(record.cveId, input.changedFrom, input.changedTo),
+            )
+          : toKevRecordSummary(record, asOf),
+      ),
+      ...(removed !== undefined ? { removed } : {}),
       ...(hasMore ? { cursor: pagination.next(offset + limit, limit) } : {}),
       hasMore,
     };
@@ -381,6 +437,15 @@ export const searchKevTool = tool('cisa_search_kev', {
     if (result.cursor) lines.push(`**Next cursor:** \`${result.cursor}\``);
     lines.push('');
     for (const record of result.results) lines.push(...renderKevRecord(record), '');
+    if (result.removed !== undefined) {
+      if (result.removed.length === 0) {
+        lines.push('**Removed in window:** none', '');
+      } else {
+        lines.push(`**Removed in window (${result.removed.length}):**`);
+        for (const entry of result.removed) lines.push(renderKevRemovedEntry(entry));
+        lines.push('');
+      }
+    }
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });
@@ -423,9 +488,26 @@ function zeroHitNotice(
   counts: KevFilterCount[],
   snapshot: KevSnapshot,
   asOf: string,
+  kevHistory: KevHistoryMeta,
+  removed?: readonly KevRemovedEntry[],
 ): string {
   const { records } = snapshot;
   const fragments: string[] = [];
+  const beforeHistoryStart =
+    filters.changedTo !== undefined && filters.changedTo < KEV_HISTORY_START;
+  const removedCount = removed?.length ?? 0;
+
+  if (beforeHistoryStart) {
+    fragments.push(
+      `KEV revision and removal history begins on ${KEV_HISTORY_START}; changedTo=${filters.changedTo} falls before tracked history coverage, so earlier changes cannot be established.`,
+    );
+  }
+  if (filters.changedFrom !== undefined && filters.changedFrom > kevHistory.through) {
+    fragments.push(
+      `KEV revision and removal history is currently tracked through ${kevHistory.through}.`,
+    );
+  }
+
   const unmatchedCounts = counts.filter((count) => count.alone === 0);
   const unmatched = unmatchedCounts.map((count) => count.filter);
 
@@ -433,13 +515,21 @@ function zeroHitNotice(
     if (key !== 'vendorProject' && key !== 'product') continue;
     const value = filters[key];
     if (value === undefined) continue;
-    const { scope, labels } = getKevCatalog().suggestLabels(key, value, filters, snapshot, asOf);
+    const { scope, labels, total } = getKevCatalog().suggestLabels(
+      key,
+      value,
+      filters,
+      snapshot,
+      asOf,
+    );
     fragments.push(`${key}=${value} matches no entry on its own.`);
     fragments.push(
       labels.length
         ? `${scope === 'filtered' ? 'Filtered' : 'Catalog-wide'} ${key} suggestions (entries per label): ${labels.map(({ label, count }) => `"${label}" (${formatCount(count)})`).join(', ')}.`
         : `No ${key} label shares a whole token ${scope === 'filtered' ? 'among entries matching the other filters' : 'across the catalog'}. Drop ${key} and try nameContains.`,
     );
+    const overflow = labelOverflowNotice(labels.length, total, key);
+    if (overflow) fragments.push(overflow);
   }
   if (unmatched.includes('cwe')) {
     const emptyCwes = records.filter((record) => record.cwes.length === 0).length;
@@ -448,12 +538,24 @@ function zeroHitNotice(
     );
   }
   const others = unmatched.filter(
-    (key) => key !== 'vendorProject' && key !== 'product' && key !== 'cwe',
+    (key) =>
+      key !== 'vendorProject' &&
+      key !== 'product' &&
+      key !== 'cwe' &&
+      !(beforeHistoryStart && key === 'changedTo'),
   );
   if (others.length > 0) {
-    fragments.push(
-      `${others.map((key) => setAs(filters, key)).join(', ')} ${others.length === 1 ? 'matches no entry on its own — relax or drop it.' : 'each match no entry on their own — relax or drop them.'}`,
-    );
+    const changeOnly =
+      removedCount > 0 && others.every((key) => key === 'changedFrom' || key === 'changedTo');
+    if (changeOnly) {
+      fragments.push(
+        `No currently listed KEV entry has a revision matching ${others.map((key) => setAs(filters, key)).join(', ')}.`,
+      );
+    } else {
+      fragments.push(
+        `${others.map((key) => setAs(filters, key)).join(', ')} ${others.length === 1 ? 'matches no entry on its own — relax or drop it.' : 'each match no entry on their own — relax or drop them.'}`,
+      );
+    }
   }
   /* Every entry fails a filter that matches nothing, so what dropping it restores
    * is exactly what the other filters match together — often nothing. */
@@ -496,6 +598,12 @@ function zeroHitNotice(
             )
             .join(', ')}.`
         : 'Every filter matches entries on its own, but no single filter explains the miss — only relaxing two or more of them together restores a result.',
+    );
+  }
+
+  if (removedCount > 0) {
+    fragments.push(
+      `${formatCount(removedCount)} removed ${removedCount === 1 ? 'entry' : 'entries'} fell in the change window and ${removedCount === 1 ? 'is' : 'are'} listed in removed (filtered by date only, outside results pagination).`,
     );
   }
 

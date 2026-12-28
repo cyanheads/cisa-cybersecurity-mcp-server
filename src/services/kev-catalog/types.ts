@@ -68,12 +68,72 @@ export interface KevCatalogView {
   snapshot: KevSnapshot;
 }
 
+/** Earliest UTC commit date covered by the bundled `cisagov/kev-data` change log. */
+export const KEV_HISTORY_START = '2025-01-27' as const;
+
+/** Tracked fields emitted in KEV revision records. */
+export const KEV_REVISION_FIELDS = [
+  'dueDate',
+  'requiredAction',
+  'knownRansomwareCampaignUse',
+  'forensicTriage',
+  'catalogMembership',
+] as const;
+
+/** One field name carried by a {@link KevRevision}. */
+export type KevRevisionField = (typeof KEV_REVISION_FIELDS)[number];
+
+/** One recorded post-addition change to a KEV entry. */
+export interface KevRevision {
+  catalogVersion: string;
+  changedOn: string;
+  field: KevRevisionField;
+  from: string;
+  to: string;
+}
+
+/** One CVE currently removed from the KEV catalog during the tracked history window. */
+export interface KevRemovedEntry {
+  cveId: string;
+  lastDueDate: string;
+  removedOn: string;
+}
+
+/** Coverage window and refresh status of the KEV revision and removal log. */
+export interface KevHistoryMeta {
+  stale: boolean;
+  start: typeof KEV_HISTORY_START;
+  through: string;
+}
+
+/** Full in-process status of the KEV history service for `cisa_list_reference` (`sources`). */
+export interface KevHistoryState extends KevHistoryMeta {
+  lastAttemptedAt: string | null;
+  lastCommitSha: string;
+  lastVerifiedAt: string | null;
+  removedCount: number;
+  revisionCount: number;
+}
+
+/** Build-time generated KEV revision and removal dataset bundled in `src/reference/kev-history-data.ts`. */
+export interface BundledKevHistoryData {
+  readonly baselineCommitDate: string;
+  readonly baselineSha: string;
+  readonly lastCommitDate: string;
+  readonly lastCommitSha: string;
+  readonly removed: ReadonlyArray<KevRemovedEntry>;
+  readonly revisions: Readonly<Record<string, ReadonlyArray<KevRevision>>>;
+  readonly start: typeof KEV_HISTORY_START;
+  readonly through: string;
+}
+
 /** What `cisa_list_reference` topic `sources` reports about the KEV tier. */
 export interface KevCatalogState {
   catalogVersion: string | null;
   count: number | null;
   dateReleased: string | null;
   kevFreshness: KevFreshness;
+  kevHistory: KevHistoryMeta;
   lastCheckedAt: string | null;
   lastModified: string | null;
   refreshCron: string;

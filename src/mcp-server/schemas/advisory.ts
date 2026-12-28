@@ -14,13 +14,18 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { escapeMarkdownInline, OUTLINE_VARIANT } from '@cyanheads/mcp-ts-core/utils';
 import { normalizeIdSeparators } from '@/mcp-server/schemas/normalize-id-separators.js';
 import { renderUrl } from '@/mcp-server/schemas/render-url.js';
+import { CVE_ID_REGEX } from '@/reference/vulnerability-identifiers.js';
 import {
   ADVISORY_ID_PATTERN,
   advisoryIdDate,
   advisoryWebUrl,
   normalizeAdvisoryId,
 } from '@/services/csaf-mirror/normalize.js';
-import type { NormalizedAdvisory, VendorAdvisorySchema } from '@/services/csaf-mirror/types.js';
+import type {
+  AdvisoryVulnerability,
+  NormalizedAdvisory,
+  VendorAdvisorySchema,
+} from '@/services/csaf-mirror/types.js';
 
 /**
  * An advisory ID as callers type it. {@link normalizeAdvisoryId} runs before
@@ -61,8 +66,21 @@ export const AdvisoryHeaderSchema = z
     series: z.enum(['ICSA', 'ICSMA']).describe('Advisory series.'),
     status: z.string().describe('CSAF tracking status, e.g. final or interim.'),
     csafVersion: z.string().describe('CSAF schema version the document declares.'),
-    published: z.string().describe('Initial release date, ISO 8601.'),
-    revised: z.string().describe('Current release date, ISO 8601.'),
+    published: z
+      .string()
+      .describe(
+        "CISA's release date derived from the advisory ID (YYYY-MM-DD), falling back to initialReleaseDate only if the ID day is out of range. Can be later than revised (for example on republished vendor advisories such as ICSA-25-182-02 and some older CISA advisories).",
+      ),
+    initialReleaseDate: z
+      .string()
+      .describe(
+        'CSAF tracking.initial_release_date verbatim, ISO 8601. On republished vendor advisories this is often the originating vendor date, and on some older CISA advisories it differs from published.',
+      ),
+    revised: z
+      .string()
+      .describe(
+        'CSAF tracking.current_release_date, ISO 8601. Can precede published when an advisory was revised before CISA published it (for example ICSA-25-182-02).',
+      ),
     revision: z.string().describe('Document revision number.'),
     publisherCategory: z
       .string()
@@ -73,6 +91,12 @@ export const AdvisoryHeaderSchema = z
     attribution: z
       .string()
       .describe('Who authored the text and under what terms it may be redistributed.'),
+    kevCves: z
+      .array(z.string().regex(CVE_ID_REGEX).describe('One CVE identifier.'))
+      .optional()
+      .describe(
+        'Every CVE this advisory covers that is in the CISA KEV catalog, in ascending order. Empty when none match; absent when the KEV snapshot is not loaded.',
+      ),
   })
   .describe('Advisory identity, dates, and source attribution.');
 
@@ -202,10 +226,7 @@ const AdvisoryNoteSchema = z
 
 export const AdvisoryVulnerabilitySchema = z
   .object({
-    cve: z
-      .string()
-      .regex(/^CVE-[0-9]{4}-[0-9]{4,19}$/)
-      .describe('The CVE identifier.'),
+    cve: z.string().regex(CVE_ID_REGEX).describe('The CVE identifier.'),
     cweId: z.string().optional().describe('CWE identifier, when the entry carries one.'),
     cweName: z.string().optional().describe('CWE name, when the entry carries one.'),
     title: z.string().optional().describe('Vulnerability title, when the entry carries one.'),
@@ -329,6 +350,45 @@ export const AdvisoryVulnerabilitySchema = z
   })
   .describe('One vulnerability the advisory covers.');
 
+/** Compact per-CVE triage view returned by `cisa_get_advisory` under `vulnerabilityDetail: "summary"`. */
+export const AdvisoryVulnerabilitySummarySchema = z
+  .object({
+    cve: z.string().regex(CVE_ID_REGEX).describe('The CVE identifier.'),
+    cweId: z.string().optional().describe('CWE identifier, when the entry carries one.'),
+    title: z.string().optional().describe('Vulnerability title, when the entry carries one.'),
+    maxScore: z
+      .number()
+      .optional()
+      .describe(
+        'Highest CVSS base score for this entry (within selected products when productScoped is true). Absent when unscored.',
+      ),
+    maxSeverity: z
+      .string()
+      .optional()
+      .describe('Severity band for maxScore. Absent when unscored.'),
+    severityDerived: z
+      .boolean()
+      .optional()
+      .describe(
+        'True when maxSeverity was derived here (for example from a CVSS v2 score) rather than published upstream. Absent otherwise.',
+      ),
+    inKev: z
+      .boolean()
+      .optional()
+      .describe(
+        'Whether this CVE is in the loaded CISA KEV catalog snapshot. Absent when the KEV snapshot is not loaded.',
+      ),
+    remediationCategories: z
+      .array(z.string().describe('One CSAF remediation category.'))
+      .describe(
+        'Distinct CSAF remediation categories for this entry, in document order. Empty when none apply.',
+      ),
+  })
+  .describe('Compact triage summary of one vulnerability the advisory covers.');
+
+/** The inferred shape of {@link AdvisoryVulnerabilitySummarySchema}. */
+export type AdvisoryVulnerabilitySummary = z.infer<typeof AdvisoryVulnerabilitySummarySchema>;
+
 export const AdvisoryRevisionSchema = z
   .object({
     number: z.string().describe('Revision number.'),
@@ -378,6 +438,18 @@ type OutlineSection = z.infer<typeof AdvisoryOutlineSectionSchema>;
  * its miss arm; the resource throws on a miss, so it uses the shape as-is.
  */
 export const AdvisoryDocumentOutputShape = {
+  indexCheckpoint: z
+    .string()
+    .nullable()
+    .describe(
+      'Newest CSAF current_release_date revision timestamp held by the local advisory index, ISO 8601, or null if none.',
+    ),
+  indexLastSyncedAt: z
+    .string()
+    .nullable()
+    .describe(
+      'When the local advisory index last completed a full sync, ISO 8601, or null if never (for example on a readable partial first seed).',
+    ),
   siblingIds: z
     .array(
       z
@@ -441,6 +513,62 @@ export function advisoryCves(doc: NormalizedAdvisory): string[] {
   return [...new Set(doc.vulnerabilities.map((vulnerability) => vulnerability.cve))];
 }
 
+/** Distinct CVEs this advisory covers that are present in the loaded KEV catalog, in ascending order. */
+export function advisoryKevCves(
+  doc: NormalizedAdvisory,
+  kevById: ReadonlyMap<string, unknown>,
+): string[] {
+  return advisoryCves(doc)
+    .filter((cve) => kevById.has(cve))
+    .sort();
+}
+
+/** Project full (or product-scoped) vulnerability entries into compact triage summaries. */
+export function summarizeAdvisoryVulnerabilities(
+  vulnerabilities: readonly AdvisoryVulnerability[],
+  kevById?: ReadonlyMap<string, unknown>,
+): AdvisoryVulnerabilitySummary[] {
+  return vulnerabilities.map((entry) => {
+    let best: AdvisoryVulnerability['scores'][number] | undefined;
+    for (const score of entry.scores) {
+      if (
+        !best ||
+        score.baseScore > best.baseScore ||
+        (score.baseScore === best.baseScore && best.severityDerived && !score.severityDerived)
+      ) {
+        best = score;
+      }
+    }
+    const remediationCategories = [
+      ...new Set(entry.remediations.map((remediation) => remediation.category)),
+    ];
+    return {
+      cve: entry.cve,
+      ...(entry.cweId !== undefined ? { cweId: entry.cweId } : {}),
+      ...(entry.title !== undefined ? { title: entry.title } : {}),
+      ...(best !== undefined
+        ? {
+            maxScore: best.baseScore,
+            maxSeverity: best.baseSeverity,
+            ...(best.severityDerived ? { severityDerived: true } : {}),
+          }
+        : {}),
+      ...(kevById !== undefined ? { inKev: kevById.has(entry.cve) } : {}),
+      remediationCategories,
+    };
+  });
+}
+
+/** Distinguish a summary entry from a full vulnerability entry in union output rendering. */
+export function isAdvisoryVulnerabilitySummary(
+  entry: Vulnerability | AdvisoryVulnerabilitySummary,
+): entry is AdvisoryVulnerabilitySummary {
+  return 'remediationCategories' in entry;
+}
+
+/** CVE count above which an advisory outline also points callers at `vulnerabilityDetail: "summary"`. */
+const SUMMARY_CVE_THRESHOLD = 20;
+
 /**
  * The outline extractor the tool and the resource share: one entry per section
  * the advisory actually carries — the same set `unknown_section` validates
@@ -456,14 +584,26 @@ export function extractAdvisorySections(doc: NormalizedAdvisory): OutlineSection
 }
 
 /**
- * The sentence an outline notice adds when the vulnerabilities section alone
- * overflows `budget` — `sections` cannot bring it under, `cves` can. Empty
- * otherwise.
+ * Guidance an outline notice adds for the vulnerabilities section: `cves`
+ * narrowing when the section alone overflows `budget`, plus `vulnerabilityDetail: "summary"`
+ * when the advisory covers more than 20 CVEs. Empty otherwise.
  */
 export function cvesNarrowingHint(sections: readonly OutlineSection[], budget: number): string {
   const vulnerabilities = sections.find((section) => section.name === 'vulnerabilities');
-  if (!vulnerabilities || vulnerabilities.bytes <= budget) return '';
-  return `The vulnerabilities section alone is ${vulnerabilities.bytes} bytes; pass cves with IDs from its listed CVEs to cisa_get_advisory to read only those entries.`;
+  if (!vulnerabilities) return '';
+  const parts: string[] = [];
+  if (vulnerabilities.bytes > budget) {
+    parts.push(
+      `The vulnerabilities section alone is ${vulnerabilities.bytes} bytes; pass cves with IDs from its listed CVEs to cisa_get_advisory to read only those entries.`,
+    );
+  }
+  const cveCount = vulnerabilities.cves?.length ?? 0;
+  if (cveCount > SUMMARY_CVE_THRESHOLD) {
+    parts.push(
+      `With ${cveCount} CVEs, pass vulnerabilityDetail: "summary" to cisa_get_advisory to scan severity, KEV status, and remediation categories before requesting full entries with cves.`,
+    );
+  }
+  return parts.join(' ');
 }
 
 /**
@@ -538,15 +678,34 @@ export function renderOutlineCves(sections: readonly OutlineSection[]): string[]
     : [];
 }
 
+/** Render the local index checkpoint and last-sync timestamp on one Markdown-escaped line. */
+export function renderAdvisoryIndexMetadata(index: {
+  indexCheckpoint: string | null;
+  indexLastSyncedAt: string | null;
+}): string {
+  return `**Index checkpoint:** ${escapeMarkdownInline(index.indexCheckpoint ?? 'none')} · **Index last synced:** ${escapeMarkdownInline(index.indexLastSyncedAt ?? 'never')}`;
+}
+
 /** Render the advisory header block. */
-export function renderAdvisoryHeader(advisory: Header): string[] {
+export function renderAdvisoryHeader(
+  advisory: Header,
+  index?: { indexCheckpoint: string | null; indexLastSyncedAt: string | null },
+): string[] {
   advisory = literalFields(advisory);
   return [
     `# ${advisory.advisoryId} — ${advisory.title}`,
     `**Series:** ${advisory.series} · **Status:** ${advisory.status} · **CSAF version:** ${advisory.csafVersion}`,
-    `**Published:** ${advisory.published} · **Revised:** ${advisory.revised} · **Revision:** ${advisory.revision}`,
+    `**Published:** ${advisory.published} · **Initial release date (CSAF):** ${advisory.initialReleaseDate} · **Revised:** ${advisory.revised} · **Revision:** ${advisory.revision}`,
     `**Publisher:** ${advisory.publisherName} (category ${advisory.publisherCategory})`,
+    ...(advisory.kevCves !== undefined
+      ? [
+          `**In KEV (${advisory.kevCves.length}):** ${
+            advisory.kevCves.length > 0 ? advisory.kevCves.join(', ') : 'none of its CVEs'
+          }`,
+        ]
+      : []),
     `**Web:** ${advisory.url} · **CSAF:** ${advisory.csafUrl}`,
+    ...(index ? [renderAdvisoryIndexMetadata(index)] : []),
     `**Attribution:** ${advisory.attribution}`,
     '',
   ];
@@ -696,6 +855,36 @@ export function renderAdvisoryVulnerabilities(vulnerabilities: Vulnerability[]):
     }
     lines.push('');
   }
+  return lines;
+}
+
+/** Render compact per-CVE vulnerability triage summaries. */
+export function renderAdvisoryVulnerabilitySummaries(
+  vulnerabilities: AdvisoryVulnerabilitySummary[],
+): string[] {
+  const lines = ['## Vulnerabilities (summary)'];
+  for (const entry of vulnerabilities) {
+    const item = literalFields(entry);
+    const details: string[] = [];
+    if (item.maxScore !== undefined || item.maxSeverity !== undefined) {
+      const scoreText = [
+        item.maxScore !== undefined ? String(item.maxScore) : undefined,
+        item.maxSeverity,
+      ]
+        .filter(Boolean)
+        .join(' ');
+      details.push(`**CVSS:** ${scoreText}${item.severityDerived ? ' (band derived)' : ''}`);
+    } else {
+      details.push('**CVSS:** unscored');
+    }
+    if (item.cweId) details.push(`**CWE:** ${item.cweId}`);
+    if (item.inKev !== undefined) details.push(`**In KEV:** ${item.inKev ? 'yes' : 'no'}`);
+    details.push(
+      `**Remediations:** ${item.remediationCategories.length > 0 ? item.remediationCategories.join(', ') : 'none'}`,
+    );
+    lines.push(`- **${item.cve}**${item.title ? ` — ${item.title}` : ''} · ${details.join(' · ')}`);
+  }
+  lines.push('');
   return lines;
 }
 

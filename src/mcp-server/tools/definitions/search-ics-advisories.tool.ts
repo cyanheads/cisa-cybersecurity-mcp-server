@@ -51,7 +51,7 @@ import {
   VendorAdvisorySchema,
 } from '@/services/csaf-mirror/types.js';
 import { getKevCatalog } from '@/services/kev-catalog/kev-catalog-service.js';
-import { labelNeedle } from '@/services/label-search.js';
+import { labelNeedle, labelOverflowNotice } from '@/services/label-search.js';
 import { assertSearchTextLength } from '@/services/search-text.js';
 
 const MAX_PAGE_SIZE = READ_INPUT_LIMITS.cisa_search_ics_advisories.cap;
@@ -59,8 +59,16 @@ const MAX_PAGE_SIZE = READ_INPUT_LIMITS.cisa_search_ics_advisories.cap;
 export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
   title: 'cisa_search_ics_advisories',
   description:
-    'Search the CISA industrial control system advisory corpus — every CSAF 2.0 advisory covering PLC, HMI, SCADA, building-automation, and medical-device products from 2010 onward. Filter by vendor, product, CVE, CWE, CVSS range, severity band, critical-infrastructure sector, advisory series, publication date, revision date, or whether an advisory covers a CVE in the CISA Known Exploited Vulnerabilities catalog. Full-text search covers advisory titles and summaries, vendor and product names, originating vendor advisory reference summaries, vulnerability summary and description notes, and CWE names. Sector filtering reaches only advisories that carry a sector note, which begins in 2017; the response reports how many documents a sector filter can never match. Returns advisory IDs for cisa_get_advisory, the CVEs each advisory covers and which of them are in KEV, and the source URL and attribution every advisory response carries.',
+    'Search the CISA industrial control system advisory corpus — every CSAF 2.0 advisory covering PLC, HMI, SCADA, building-automation, and medical-device products from 2010 onward. Filter by vendor, product, CVE, CWE, CVSS range, severity band, critical-infrastructure sector, advisory series, CISA release date, CSAF revision date, or whether an advisory covers a CVE in the CISA Known Exploited Vulnerabilities catalog. Full-text search covers advisory titles and summaries, vendor and product names, originating vendor advisory reference summaries, vulnerability summary and description notes, and CWE names. Sector filtering reaches only advisories that carry a sector note — coverage is near-zero before 2017 (only rare revised advisories such as ICSA-12-349-01 and ICSA-15-335-03 carry one), partial 2017 through 2022, and complete from 2023; the response reports how many documents a sector filter can never match. Returns advisory IDs for cisa_get_advisory, the CVEs and CWEs each advisory covers, which CVEs are in KEV, and the source URL and attribution every advisory response carries.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+
+  inputAliases: {
+    vendorProject: 'vendor',
+    productQuery: 'product',
+    cveIds: 'cves',
+    cveId: 'cve',
+    cweId: 'cwe',
+  },
 
   input: z.object({
     q: z
@@ -68,7 +76,7 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
       .min(2)
       .optional()
       .describe(
-        'Full-text search over advisory titles and summaries, vendor and product names, originating vendor advisory reference summaries, vulnerability summary and description notes, and CWE names. FTS5 operators are treated as text. Punctuation-only tokens are ignored, and the remaining tokens are AND-combined. Needs at least one word or number. For exact membership use cve, cves, or cwe. For an ICSA or ICSMA ID use cisa_get_advisory. The response gives exact lookup guidance when q mentions these identifiers.',
+        'Full-text search over advisory titles and summaries, vendor and product names, originating vendor advisory reference summaries, vulnerability summary and description notes, and CWE names. ASCII letter words of three or more letters match both singular and plural forms. FTS5 operators are treated as text. Punctuation-only tokens are ignored, and the remaining tokens are AND-combined. Needs at least one word or number. For exact membership use cve, cves, or cwe. For an ICSA or ICSMA ID use cisa_get_advisory. The response gives exact lookup guidance when q mentions these identifiers.',
       ),
     vendor: z
       .string()
@@ -141,22 +149,22 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
         'coordinator selects CISA-authored advisories; other selects vendor advisories CISA republished, over a quarter of the corpus.',
       ),
     publishedFrom: CalendarDateInputSchema.optional().describe(
-      'Earliest initial release date, inclusive, YYYY-MM-DD.',
+      'Earliest CISA release date (published, derived from the advisory ID with fallback to initialReleaseDate), inclusive, YYYY-MM-DD. Can be later than revised on some advisories (for example ICSA-25-182-02).',
     ),
     publishedTo: CalendarDateInputSchema.optional().describe(
-      'Latest initial release date, inclusive, YYYY-MM-DD.',
+      'Latest CISA release date (published, derived from the advisory ID with fallback to initialReleaseDate), inclusive, YYYY-MM-DD. Can be later than revised on some advisories (for example ICSA-25-182-02).',
     ),
     revisedFrom: CalendarDateInputSchema.optional().describe(
-      'Earliest current release date, inclusive, YYYY-MM-DD.',
+      'Earliest CSAF revision date (revised, tracking.current_release_date), inclusive, YYYY-MM-DD. Can precede published when an advisory was revised before CISA published it (for example ICSA-25-182-02).',
     ),
     revisedTo: CalendarDateInputSchema.optional().describe(
-      'Latest current release date, inclusive, YYYY-MM-DD.',
+      'Latest CSAF revision date (revised, tracking.current_release_date), inclusive, YYYY-MM-DD. Can precede published when an advisory was revised before CISA published it (for example ICSA-25-182-02).',
     ),
     sortBy: z
       .enum(['relevance', 'published', 'revised', 'maxCvss'])
       .default('revised')
       .describe(
-        'relevance requires q and ranks by FTS5 bm25, with lower weight for advisory summaries, vulnerability notes, and CWE names.',
+        'relevance requires q and ranks by FTS5 bm25, with lower weight for advisory summaries, vulnerability notes, and CWE names. published orders by CISA release date (derived from the advisory ID).',
       ),
     order: z
       .enum(['asc', 'desc'])
@@ -210,6 +218,19 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
               .array(z.string().describe('One CVE identifier.'))
               .describe('Up to twenty CVEs; cveCount carries the full count.'),
             cveCount: z.number().int().describe('Distinct CVEs the advisory covers.'),
+            cwes: z
+              .array(z.string().describe('One CWE identifier.'))
+              .optional()
+              .describe(
+                'Up to twenty distinct CWE IDs in ascending numeric order; cweCount carries the full count. When cwe is set and matches past position twenty, the matched CWE fills the twentieth slot while preserving ascending order. Absent when the index predates CWE indexing.',
+              ),
+            cweCount: z
+              .number()
+              .int()
+              .optional()
+              .describe(
+                'Distinct CWE IDs across the advisory. Absent when the index predates CWE indexing.',
+              ),
             matchedCves: z
               .array(z.string().describe('One requested CVE identifier.'))
               .optional()
@@ -244,8 +265,21 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
               .string()
               .optional()
               .describe('The sector note verbatim, when the advisory carries one.'),
-            published: z.string().describe('Initial release date, ISO 8601.'),
-            revised: z.string().describe('Current release date, ISO 8601.'),
+            published: z
+              .string()
+              .describe(
+                "CISA's release date derived from the advisory ID (YYYY-MM-DD), falling back to initialReleaseDate only if the ID day is out of range. Can be later than revised (for example on republished vendor advisories such as ICSA-25-182-02 and some older CISA advisories).",
+              ),
+            initialReleaseDate: z
+              .string()
+              .describe(
+                'CSAF tracking.initial_release_date verbatim, ISO 8601. On republished vendor advisories this is often the originating vendor date, and on some older CISA advisories it differs from published.',
+              ),
+            revised: z
+              .string()
+              .describe(
+                'CSAF tracking.current_release_date, ISO 8601. Can precede published when an advisory was revised before CISA published it (for example ICSA-25-182-02).',
+              ),
             revision: z.string().describe('Document revision number.'),
             publisherCategory: z
               .string()
@@ -503,7 +537,8 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
 
     const page = await mirror.search(filters, ctx, kevCves);
     const stored = page.ingestContentVersion ?? 0;
-    const cweMayBeIncomplete = input.cwe !== undefined && stored < CWE_INGEST_CONTENT_VERSION;
+    const cweIndexStale = stored < CWE_INGEST_CONTENT_VERSION;
+    const cweMayBeIncomplete = input.cwe !== undefined && cweIndexStale;
     const qMayBeIncomplete =
       input.q !== undefined && stored < VENDOR_ADVISORIES_INGEST_CONTENT_VERSION;
     const state = await mirror.state();
@@ -530,7 +565,7 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
     const coverage = page.coverage;
     if (input.sector && coverage) {
       ctx.enrich({
-        sectorCoverage: `${formatCount(coverage.noSector)} of ${advisories(coverage.total)} ${coverage.noSector === 1 ? 'carries' : 'carry'} no sector note and cannot match a sector filter. Coverage begins in 2017 and is complete from 2023; every advisory published before 2017 is excluded by this filter regardless of which sectors it affects.`,
+        sectorCoverage: `${formatCount(coverage.noSector)} of ${advisories(coverage.total)} ${coverage.noSector === 1 ? 'carries' : 'carry'} no sector note and cannot match a sector filter. Coverage is near-zero before 2017 (only rare revised advisories such as ICSA-12-349-01 and ICSA-15-335-03 carry one), partial 2017 through 2022, and complete from 2023; almost every pre-2017 advisory is excluded by this filter regardless of which sectors it affects.`,
       });
     }
     if (
@@ -576,7 +611,11 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
     }
     if (cweMayBeIncomplete) {
       notices.push(
-        'This cwe result may be incomplete: the advisory index was built before CWE membership was recorded and has not been re-ingested since, so an advisory it has not re-ingested cannot match. The server re-ingests such an index in the background when it starts, and cisa_list_reference with topic sources shows sync status in_progress while that runs; repeat the search once it finishes, when this notice no longer appears.',
+        'This cwe result may be incomplete: the advisory index was built before CWE membership was recorded and has not been re-ingested since, so an advisory it has not re-ingested cannot match and per-result cwes and cweCount are omitted. The server re-ingests such an index in the background when it starts, and cisa_list_reference with topic sources shows sync status in_progress while that runs; repeat the search once it finishes, when this notice no longer appears.',
+      );
+    } else if (cweIndexStale) {
+      notices.push(
+        'Per-result cwes and cweCount are omitted: the advisory index was built before CWE membership was recorded and has not been re-ingested since. The server re-ingests such an index in the background when it starts, and cisa_list_reference with topic sources shows sync status in_progress while that runs; repeat the search once it finishes, when this notice no longer appears.',
       );
     }
     if (qMayBeIncomplete) {
@@ -635,7 +674,7 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
         `**Series:** ${advisory.series} · **Publisher category:** ${escapeMarkdownInline(advisory.publisherCategory)} · **Revision:** ${escapeMarkdownInline(advisory.revision)}`,
       );
       lines.push(
-        `**Published:** ${escapeMarkdownInline(advisory.published)} · **Revised:** ${escapeMarkdownInline(advisory.revised)}`,
+        `**Published:** ${escapeMarkdownInline(advisory.published)} · **Initial release date (CSAF):** ${escapeMarkdownInline(advisory.initialReleaseDate)} · **Revised:** ${escapeMarkdownInline(advisory.revised)}`,
       );
       lines.push(
         `**Vendors (${advisory.vendorCount}):** ${
@@ -647,6 +686,12 @@ export const searchIcsAdvisoriesTool = tool('cisa_search_ics_advisories', {
       lines.push(
         `**CVEs (${advisory.cveCount}):** ${advisory.cves.length > 0 ? advisory.cves.map(escapeMarkdownInline).join(', ') : 'none listed'}`,
       );
+      if (advisory.cwes !== undefined || advisory.cweCount !== undefined) {
+        const cwes = advisory.cwes ?? [];
+        lines.push(
+          `**CWEs (${advisory.cweCount ?? cwes.length}):** ${cwes.length > 0 ? cwes.map(escapeMarkdownInline).join(', ') : 'none listed'}`,
+        );
+      }
       if (advisory.matchedCves) lines.push(`**Matched CVEs:** ${advisory.matchedCves.join(', ')}`);
       if (advisory.kevCves) {
         lines.push(
@@ -704,7 +749,7 @@ function unmatchedFragment(
     case 'vendor':
       return `${setAs(filters, key)} matches no ${scope}advisory on its own. Vendor names are the advisory's own labels and are not normalized — the same company appears under several spellings. Try a shorter substring, or search with q instead.`;
     case 'sector':
-      return `${setAs(filters, key)} matches no ${scope}advisory on its own. Sector coverage begins in 2017, and an advisory with no sector note never matches a sector filter; sectorCoverage gives the count.`;
+      return `${setAs(filters, key)} matches no ${scope}advisory on its own. Sector coverage is near-zero before 2017 (only rare revised advisories carry one), and an advisory with no sector note never matches a sector filter; sectorCoverage gives the count.`;
     case 'cve':
       return `No ${scope}ICS advisory covers that CVE; call cisa_check_cve_status to see whether it is in KEV instead.`;
     case 'cves':
@@ -764,15 +809,23 @@ function zeroHitNotice(
       `${plain.join(', ')} ${plain.length === 1 ? 'matches' : 'each match'} no ${scope}advisory ${plain.length === 1 ? 'on its own — relax or drop it.' : 'on their own — relax or drop them.'}`,
     );
   }
-  for (const { filter, suggestions, restoredByDropping } of unmatched) {
+  for (const { filter, suggestions, suggestionTotal, restoredByDropping } of unmatched) {
     if (!suggestions?.length) continue;
     const scope = allCounts.length > 1 && restoredByDropping > 0 ? 'Filtered' : 'Index-wide';
     const labels = suggestions
-      .map(({ label, count }) => `${JSON.stringify(label)} (${count})`)
+      .map(({ label, count }) => `${JSON.stringify(label)} (${formatCount(count)})`)
       .join(', ');
     fragments.push(
       `${scope} ${filter} suggestions (${partial ? 'indexed ' : ''}advisories per label): ${labels}.`,
     );
+    if (filter === 'vendor' || filter === 'product') {
+      const overflow = labelOverflowNotice(
+        suggestions.length,
+        suggestionTotal ?? suggestions.length,
+        filter,
+      );
+      if (overflow) fragments.push(overflow);
+    }
   }
   if (cweWithheld || qMayBeIncomplete) return fragments.join(' ');
 

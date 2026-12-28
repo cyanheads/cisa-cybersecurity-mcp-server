@@ -154,6 +154,36 @@ describe('startBackgroundRefresh', () => {
       expect(kev.refresh).toHaveBeenCalledTimes(1);
     });
 
+    it('runs KEV history refresh at boot and on kevRefreshCron, and disables both when kevRefreshCron is off', async () => {
+      const kevHistory = { refresh: vi.fn(async () => {}) };
+      await startBackgroundRefresh(options({ kevHistory }));
+      expect(kevHistory.refresh).toHaveBeenCalledTimes(1);
+      expect(kevHistory.refresh).toHaveBeenCalledWith(getCsafMirror().shutdownSignal);
+
+      await job('kev-catalog-refresh').task.execute();
+      expect(kev.refresh).toHaveBeenCalledTimes(1);
+      expect(kevHistory.refresh).toHaveBeenCalledTimes(2);
+
+      schedulerService.destroyAll();
+      kevHistory.refresh.mockClear();
+
+      await startBackgroundRefresh(options({ kevHistory, kevRefreshCron: 'off' }));
+      expect(kevHistory.refresh).not.toHaveBeenCalled();
+    });
+
+    it('a failing KEV history refresh does not block KEV catalog refresh or reject boot', async () => {
+      const warning = vi.spyOn(logger, 'warning');
+      const kevHistory = {
+        refresh: vi.fn(async () => {
+          throw new Error('github down');
+        }),
+      };
+      await expect(startBackgroundRefresh(options({ kevHistory }))).resolves.toBeUndefined();
+      await job('kev-catalog-refresh').task.execute();
+      expect(kev.refresh).toHaveBeenCalledTimes(1);
+      expect(warning).toHaveBeenCalledWith(expect.stringContaining('KEV history refresh failed'));
+    });
+
     it('the advisory job refreshes a synced index with one manifest request', async () => {
       await seed();
       /* The boot pass refreshes too; this test is about the scheduled run after it. */

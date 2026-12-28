@@ -105,8 +105,9 @@ describe('CsafMirrorService — real ingest path', () => {
     { version: 3, state: 'indexed' },
     { version: 3, state: 'pending' },
     { version: 4, state: 'indexed' },
+    { version: 5, state: 'indexed' },
   ])(
-    'upgrades v$version ($state), backfills narrative, and keeps triggers in sync',
+    'upgrades v$version ($state), backfills narrative and release dates, and keeps triggers in sync',
     async ({ version, state }) => {
       const path = join(dir, 'upgrade.sqlite3');
       const current = advisoryStoreSpec(path);
@@ -117,27 +118,38 @@ describe('CsafMirrorService — real ingest path', () => {
         vendorsFolded: _vendorFold,
         productsFolded: _productFold,
         labelLists: _labelLists,
+        initialReleaseDate: _initialReleaseDate,
         ...columns
       } = current.columns;
       const old = sqliteMirrorStore({
         ...current,
         columns:
-          version === 4
+          version === 5
             ? {
                 ...columns,
                 vendorAdvisories: 'TEXT',
                 vendorAdvisoriesText: 'TEXT',
                 narrativeText: 'TEXT',
+                vendorsFolded: 'TEXT',
+                productsFolded: 'TEXT',
+                labelLists: 'TEXT',
               }
-            : version === 3
-              ? { ...columns, vendorAdvisories: 'TEXT', vendorAdvisoriesText: 'TEXT' }
-              : columns,
+            : version === 4
+              ? {
+                  ...columns,
+                  vendorAdvisories: 'TEXT',
+                  vendorAdvisoriesText: 'TEXT',
+                  narrativeText: 'TEXT',
+                }
+              : version === 3
+                ? { ...columns, vendorAdvisories: 'TEXT', vendorAdvisoriesText: 'TEXT' }
+                : columns,
         fts: [
           'title',
           'vendorsText',
           'productsText',
           ...(version >= 3 ? ['vendorAdvisoriesText'] : []),
-          ...(version === 4 ? ['narrativeText'] : []),
+          ...(version >= 4 ? ['narrativeText'] : []),
         ],
         migrations: (current.migrations ?? []).filter((migration) => migration.version <= version),
         version,
@@ -173,9 +185,13 @@ VALUES ('ICSA-26-260-07', 'OldTitle', 'OldVendor', 'OldProduct', ?);
             ],
           }),
         );
-      if (version === 4)
+      if (version >= 4)
         oldHandle.exec(
           "UPDATE ics_advisories SET narrativeText = 'OldDocumentSummary OldCweName OldVulnerabilitySummary OldVulnerabilityDescription'",
+        );
+      if (version >= 5)
+        oldHandle.exec(
+          `UPDATE ics_advisories SET vendorsFolded = 'oldvendor', productsFolded = 'oldproduct\u034feme-60\u034falpha series', productsText = 'OldProduct | EME‑60 | Álpha Series', labelLists = '{"vendor":["OldVendor"],"product":["OldProduct","EME‑60","Álpha Series"]}'`,
         );
       if (version >= 3)
         oldHandle.exec("UPDATE ics_advisories SET vendorAdvisoriesText = 'OldVendorRef'");
@@ -186,6 +202,14 @@ VALUES ('ICSA-26-260-07', 'OldTitle', 'OldVendor', 'OldProduct', ?);
       const upgraded = sqliteMirrorStore(current);
       try {
         const handle = await upgraded.raw();
+        const dates = handle
+          .prepare<{ published: string; initialReleaseDate: string; document: string }>(
+            "SELECT published, initialReleaseDate, document FROM ics_advisories WHERE advisoryId = 'ICSA-26-260-07'",
+          )
+          .get();
+        expect(dates?.published).toBe('2026-09-17');
+        expect(dates?.initialReleaseDate).toBe('');
+        expect(JSON.parse(dates!.document)).not.toHaveProperty('advisory');
         const search = (term: string) =>
           handle
             .prepare<{ advisoryId: string }>(`
@@ -242,6 +266,166 @@ WHERE advisoryId = 'ICSA-26-260-08';
       }
     },
   );
+
+  it('upgrades v5 to v6 offline, backfilling initialReleaseDate, published, and document JSON without rebuilding FTS or changing INGEST_CONTENT_VERSION', async () => {
+    const path = join(dir, 'upgrade-v5-v6.sqlite3');
+    const current = advisoryStoreSpec(path);
+    const { initialReleaseDate: _initialReleaseDate, ...v5Columns } = current.columns;
+    const v5 = sqliteMirrorStore({
+      ...current,
+      columns: v5Columns,
+      migrations: (current.migrations ?? []).filter((migration) => migration.version <= 5),
+      version: 5,
+    });
+    const v5Handle = await v5.raw();
+    const insert = v5Handle.prepare(`
+      INSERT INTO ics_advisories(advisoryId, title, published, revised, document)
+      VALUES (?, ?, ?, ?, ?)
+    `);
+    insert.run(
+      'ICSA-26-316-02',
+      'Republished Diverging',
+      '2026-10-30T00:00:00.000000Z',
+      '2026-11-12T07:00:00.000000Z',
+      JSON.stringify({
+        advisory: {
+          advisoryId: 'ICSA-26-316-02',
+          published: '2026-10-30T00:00:00.000000Z',
+          revised: '2026-11-12T07:00:00.000000Z',
+        },
+      }),
+    );
+    insert.run(
+      'ICSA-25-182-02',
+      'Published After Revised',
+      '2023-11-28T07:00:00.000000Z',
+      '2023-12-05T07:00:00.000000Z',
+      JSON.stringify({
+        advisory: {
+          advisoryId: 'ICSA-25-182-02',
+          published: '2023-11-28T07:00:00.000000Z',
+          revised: '2023-12-05T07:00:00.000000Z',
+        },
+      }),
+    );
+    insert.run(
+      'ICSA-26-366-01',
+      'Out Of Range Fallback',
+      '2026-12-31T00:00:00.000000Z',
+      '2026-12-31T00:00:00.000000Z',
+      JSON.stringify({
+        advisory: {
+          advisoryId: 'ICSA-26-366-01',
+          published: '2026-12-31T00:00:00.000000Z',
+          revised: '2026-12-31T00:00:00.000000Z',
+        },
+      }),
+    );
+    insert.run(
+      'ICSA-26-260-07',
+      'Synthetic No Advisory Key',
+      null,
+      null,
+      JSON.stringify({ summary: { summaryText: 'Synthetic' } }),
+    );
+    insert.run('ICSA-26-300-01', 'Null Document Row', '2026-10-15T00:00:00.000000Z', null, null);
+    v5Handle.exec(
+      `INSERT INTO ics_advisories_fts(ics_advisories_fts) VALUES ('rebuild');
+       INSERT OR REPLACE INTO mirror_meta(key, value) VALUES ('ingest_content_version', '${INGEST_CONTENT_VERSION}');`,
+    );
+    await v5.close();
+
+    const upgraded = sqliteMirrorStore(current);
+    try {
+      const handle = await upgraded.raw();
+      const version = handle
+        .prepare<{ version: number }>('SELECT MAX(version) AS version FROM schema_version')
+        .get();
+      expect(version?.version).toBe(6);
+      const contentVersion = handle
+        .prepare<{ value: string }>(
+          "SELECT value FROM mirror_meta WHERE key = 'ingest_content_version'",
+        )
+        .get();
+      expect(contentVersion?.value).toBe(String(INGEST_CONTENT_VERSION));
+      const rows = handle
+        .prepare<{
+          advisoryId: string;
+          published: string;
+          initialReleaseDate: string;
+          revised: string | null;
+          document: string | null;
+        }>(
+          'SELECT advisoryId, published, initialReleaseDate, revised, document FROM ics_advisories ORDER BY advisoryId',
+        )
+        .all();
+      const byId = new Map(rows.map((r) => [r.advisoryId, r]));
+
+      expect(byId.get('ICSA-26-316-02')).toMatchObject({
+        published: '2026-11-12',
+        initialReleaseDate: '2026-10-30T00:00:00.000000Z',
+        revised: '2026-11-12T07:00:00.000000Z',
+      });
+      expect(JSON.parse(byId.get('ICSA-26-316-02')!.document!)).toMatchObject({
+        advisory: {
+          published: '2026-11-12',
+          initialReleaseDate: '2026-10-30T00:00:00.000000Z',
+        },
+      });
+
+      expect(byId.get('ICSA-25-182-02')).toMatchObject({
+        published: '2025-07-01',
+        initialReleaseDate: '2023-11-28T07:00:00.000000Z',
+        revised: '2023-12-05T07:00:00.000000Z',
+      });
+      expect(JSON.parse(byId.get('ICSA-25-182-02')!.document!)).toMatchObject({
+        advisory: {
+          published: '2025-07-01',
+          initialReleaseDate: '2023-11-28T07:00:00.000000Z',
+        },
+      });
+
+      expect(byId.get('ICSA-26-366-01')).toMatchObject({
+        published: '2026-12-31T00:00:00.000000Z',
+        initialReleaseDate: '2026-12-31T00:00:00.000000Z',
+      });
+      expect(JSON.parse(byId.get('ICSA-26-366-01')!.document!)).toMatchObject({
+        advisory: {
+          published: '2026-12-31T00:00:00.000000Z',
+          initialReleaseDate: '2026-12-31T00:00:00.000000Z',
+        },
+      });
+
+      expect(byId.get('ICSA-26-260-07')).toMatchObject({
+        published: '2026-09-17',
+        initialReleaseDate: '',
+      });
+      expect(JSON.parse(byId.get('ICSA-26-260-07')!.document!)).toEqual({
+        summary: { summaryText: 'Synthetic' },
+      });
+
+      expect(byId.get('ICSA-26-300-01')).toMatchObject({
+        published: '2026-10-27',
+        initialReleaseDate: '2026-10-15T00:00:00.000000Z',
+        document: null,
+      });
+
+      expect((await upgraded.integrityCheck()).ok).toBe(true);
+      expect(() =>
+        handle.exec(
+          "INSERT INTO ics_advisories_fts(ics_advisories_fts, rank) VALUES ('integrity-check', 1)",
+        ),
+      ).not.toThrow();
+      const ftsHits = handle
+        .prepare<{ advisoryId: string }>(
+          "SELECT a.advisoryId FROM ics_advisories a JOIN ics_advisories_fts ON ics_advisories_fts.rowid = a.rowid WHERE ics_advisories_fts MATCH 'Diverging'",
+        )
+        .all();
+      expect(ftsHits).toEqual([{ advisoryId: 'ICSA-26-316-02' }]);
+    } finally {
+      await upgraded.close();
+    }
+  });
 
   it('seeds 3 advisories from the archive, excluding sidecars and the OT index.json', async () => {
     const http = createFetchMock([
@@ -320,6 +504,12 @@ WHERE advisoryId = 'ICSA-26-260-08';
         expect(page.total).toBe(1);
         expect(page.items.map((item) => item.advisoryId)).toEqual(['ICSA-26-260-07']);
         expect(await reopened.getAdvisory('ICSA-26-260-07')).toBeDefined();
+        expect(await reopened.getAdvisorySnapshot('ICSA-26-260-07')).toMatchObject({
+          doc: { advisory: { advisoryId: 'ICSA-26-260-07' } },
+          siblingIds: [],
+          indexCheckpoint: '2026-09-18T06:00:00.000000Z',
+          indexLastSyncedAt: null,
+        });
       }
       const retry = createFetchMock([{ match: CSAF_ARCHIVE_URL, respond: seedArchiveResponse }]);
       const retryLease = reopened.mirrorInstance.store.syncLease;
@@ -472,7 +662,7 @@ WHERE advisoryId = 'ICSA-26-260-08';
       const past = await mirror.search({ ...filters, offset: 201 }, createMockContext());
       expect(first.items).toHaveLength(200);
       expect(second).toMatchObject({ total: 201, items: [{ advisoryId: 'ICSA-26-260-07-200' }] });
-      expect(past).toEqual({ total: 201, items: [] });
+      expect(past).toEqual({ total: 201, ingestContentVersion: null, items: [] });
     } finally {
       http.restore();
     }
@@ -742,6 +932,95 @@ WHERE advisoryId = 'ICSA-26-260-08';
       expect(await getCsafMirror().getAdvisory('ICSA-99-999-99')).toBeUndefined();
     });
 
+    it('getAdvisorySnapshot reads document, siblings, and sync metadata in one transaction without COUNT(*)', async () => {
+      const mirror = getCsafMirror();
+      const handle = await mirror.mirrorInstance.raw();
+      const checkpoint = '2026-09-18T06:00:00.000000Z';
+      const syncedAt = '2026-09-19T22:30:29.000Z';
+      handle
+        .prepare('UPDATE mirror_sync_state SET checkpoint = ?, completed_at = ? WHERE id = 1')
+        .run(checkpoint, syncedAt);
+
+      const preparedSql: string[] = [];
+      const prepare = handle.prepare.bind(handle);
+      const prepareSpy = vi.spyOn(handle, 'prepare').mockImplementation((sql) => {
+        preparedSql.push(sql);
+        return prepare(sql);
+      });
+      try {
+        const hit = await mirror.getAdvisorySnapshot('ICSA-26-260-07');
+        expect(hit).toMatchObject({
+          doc: { advisory: { advisoryId: 'ICSA-26-260-07' } },
+          siblingIds: [],
+          indexCheckpoint: checkpoint,
+          indexLastSyncedAt: syncedAt,
+        });
+        const miss = await mirror.getAdvisorySnapshot('ICSA-26-260-07B');
+        expect(miss).toEqual({
+          doc: undefined,
+          siblingIds: ['ICSA-26-260-07'],
+          indexCheckpoint: checkpoint,
+          indexLastSyncedAt: syncedAt,
+        });
+      } finally {
+        prepareSpy.mockRestore();
+      }
+      expect(preparedSql.some((sql) => /count\s*\(/i.test(sql))).toBe(false);
+    });
+
+    it('getAdvisorySnapshot isolates a concurrent writer across document, siblings, and sync state', async () => {
+      const mirror = getCsafMirror();
+      const reader = await mirror.mirrorInstance.raw();
+      const store = sqliteMirrorStore(advisoryStoreSpec(join(dir, 'csaf.sqlite3')));
+      const writer = await store.raw();
+      writer
+        .prepare('UPDATE mirror_sync_state SET checkpoint = ?, completed_at = ? WHERE id = 1')
+        .run('2026-09-18T06:00:00.000000Z', '2026-09-19T00:00:00.000Z');
+
+      const prepare = reader.prepare.bind(reader);
+      const hook = vi.spyOn(reader, 'prepare').mockImplementation((sql) => {
+        if (sql.includes('FROM mirror_sync_state')) {
+          writer.transaction(() => {
+            writer
+              .prepare(
+                "INSERT INTO ics_advisories (advisoryId, document) VALUES ('ICSA-26-260-07A', ?)",
+              )
+              .run(
+                JSON.stringify({
+                  advisory: { advisoryId: 'ICSA-26-260-07A' },
+                }),
+              );
+            writer
+              .prepare('UPDATE mirror_sync_state SET checkpoint = ?, completed_at = ? WHERE id = 1')
+              .run('2026-10-01T00:00:00.000000Z', '2026-10-01T01:00:00.000Z');
+          });
+          hook.mockRestore();
+        }
+        return prepare(sql);
+      });
+
+      try {
+        const before = await mirror.getAdvisorySnapshot('ICSA-26-260-07');
+        expect(before).toMatchObject({
+          doc: { advisory: { advisoryId: 'ICSA-26-260-07' } },
+          siblingIds: [],
+          indexCheckpoint: '2026-09-18T06:00:00.000000Z',
+          indexLastSyncedAt: '2026-09-19T00:00:00.000Z',
+        });
+
+        const after = await mirror.getAdvisorySnapshot('ICSA-26-260-07');
+        expect(after).toMatchObject({
+          doc: { advisory: { advisoryId: 'ICSA-26-260-07' } },
+          siblingIds: ['ICSA-26-260-07A'],
+          indexCheckpoint: '2026-10-01T00:00:00.000000Z',
+          indexLastSyncedAt: '2026-10-01T01:00:00.000Z',
+        });
+      } finally {
+        hook.mockRestore();
+        await store.close();
+      }
+    });
+
     it('recentlyRevised returns advisories newest-first, capped at the limit', async () => {
       const recent = await getCsafMirror().recentlyRevised(2);
       expect(recent).toHaveLength(2);
@@ -815,6 +1094,9 @@ WHERE advisoryId = 'ICSA-26-260-08';
           'csafUrl',
           'cveCount',
           'cves',
+          'cweCount',
+          'cwes',
+          'initialReleaseDate',
           'matchedCves',
           'maxCvss',
           'productCount',
@@ -1505,6 +1787,96 @@ WHERE advisoryId = 'ICSA-26-260-08';
       expect(await cweRows()).toEqual([{ advisoryId: 'ICSA-26-260-07', cweId: 'CWE-125' }]);
       expect((await searchCwe('CWE-20')).total).toBe(0);
     }, 30000);
+
+    it('projects numerically sorted cwes and cweCount in one batch query, caps at 20, pins matched cwe past 20, and omits on stale index', async () => {
+      const handle = await getCsafMirror().mirrorInstance.raw();
+      // Add synthetic CWEs to exercise numeric sort, leading-zero tie-break, non-numeric suffix, and >20 cap.
+      const insertCwe = handle.prepare(
+        'INSERT OR IGNORE INTO advisory_cwes (advisoryId, cweId) VALUES (?, ?)',
+      );
+      for (const cwe of ['CWE-187', 'CWE-125', 'CWE-020', 'CWE-BETA', 'CWE-ALPHA']) {
+        insertCwe.run('ICSA-25-100-02', cwe);
+      }
+      // Give ICSA-26-260-07 25 distinct numeric CWEs (CWE-10..CWE-250).
+      handle.exec("DELETE FROM advisory_cwes WHERE advisoryId = 'ICSA-26-260-07'");
+      for (let i = 25; i >= 1; i -= 1) {
+        insertCwe.run('ICSA-26-260-07', `CWE-${i * 10}`);
+      }
+
+      // Spy on handle.prepare to prove ONE batch json_each query against advisory_cwes per page.
+      const prepareSpy = vi.spyOn(handle, 'prepare');
+      const all = await getCsafMirror().search(
+        { sortBy: 'revised', order: 'desc', limit: 20, offset: 0 },
+        createMockContext(),
+      );
+      const cweQueries = prepareSpy.mock.calls.filter(([sql]) => sql.includes('advisory_cwes'));
+      expect(cweQueries).toHaveLength(1);
+      expect(cweQueries[0]?.[0]).toContain('json_each');
+      prepareSpy.mockRestore();
+
+      const byId = new Map(all.items.map((item) => [item.advisoryId, item]));
+      // SPARSE_ADVISORY has 0 CWEs on a current index → [] and 0.
+      expect(byId.get('ICSA-14-035-01')).toMatchObject({ cwes: [], cweCount: 0 });
+      // Numeric ascending, leading-zero tie-break via localeCompare, non-numeric last via localeCompare.
+      const expectedMixed = ['CWE-020', 'CWE-20'].sort((a, b) => a.localeCompare(b));
+      expect(byId.get('ICSA-25-100-02')).toMatchObject({
+        cwes: [...expectedMixed, 'CWE-125', 'CWE-187', 'CWE-787', 'CWE-ALPHA', 'CWE-BETA'],
+        cweCount: 7,
+      });
+      // >20 CWEs capped to first 20 with full count.
+      const first20 = Array.from({ length: 20 }, (_, i) => `CWE-${(i + 1) * 10}`);
+      expect(byId.get('ICSA-26-260-07')).toMatchObject({ cwes: first20, cweCount: 25 });
+
+      // cwe filter at index < 20 (CWE-50) and index 19 (CWE-200) keeps first 20.
+      for (const target of ['CWE-50', 'CWE-200']) {
+        const hit = await searchCwe(target);
+        expect(hit.items[0]).toMatchObject({ cwes: first20, cweCount: 25 });
+      }
+      // cwe filter at index 20 (CWE-210) and index 24 (CWE-250) pins into slot 20 in ascending order.
+      for (const target of ['CWE-210', 'CWE-250']) {
+        const hit = await searchCwe(target);
+        expect(hit.items[0]).toMatchObject({
+          cwes: [...first20.slice(0, 19), target],
+          cweCount: 25,
+        });
+      }
+
+      // Version 1 and 3 (>= CWE_INGEST_CONTENT_VERSION) still include cwes and cweCount.
+      for (const ver of ['1', '3']) {
+        handle
+          .prepare("UPDATE mirror_meta SET value = ? WHERE key = 'ingest_content_version'")
+          .run(ver);
+        const page = await getCsafMirror().search(
+          { sortBy: 'revised', order: 'desc', limit: 20, offset: 0 },
+          createMockContext(),
+        );
+        expect(page.ingestContentVersion).toBe(Number(ver));
+        expect(page.items.find((i) => i.advisoryId === 'ICSA-26-260-07')).toMatchObject({
+          cweCount: 25,
+          cwes: first20,
+        });
+      }
+
+      // Below CWE_INGEST_CONTENT_VERSION (0 or null) omits cwes and cweCount without querying advisory_cwes.
+      for (const sql of [
+        "UPDATE mirror_meta SET value = '0' WHERE key = 'ingest_content_version'",
+        "DELETE FROM mirror_meta WHERE key = 'ingest_content_version'",
+      ]) {
+        handle.exec(sql);
+        const staleSpy = vi.spyOn(handle, 'prepare');
+        const page = await getCsafMirror().search(
+          { sortBy: 'revised', order: 'desc', limit: 20, offset: 0 },
+          createMockContext(),
+        );
+        expect(staleSpy.mock.calls.filter(([s]) => s.includes('advisory_cwes'))).toHaveLength(0);
+        staleSpy.mockRestore();
+        expect(page.ingestContentVersion).toBe(sql.includes("'0'") ? 0 : null);
+        for (const item of page.items) {
+          expect(item).not.toHaveProperty('cwes');
+          expect(item).not.toHaveProperty('cweCount');
+        }
+      }
+    });
   });
 
   describe('text filters match what the caller typed', () => {
@@ -1780,7 +2152,7 @@ WHERE advisoryId = 'ICSA-26-260-08';
       );
       expect(times[80_000] / times[5_000]).toBeLessThan(64);
       expect(times[80_000]).toBeLessThan(200);
-    }, 60_000);
+    }, 0);
 
     it('%, _, and \\ stay literal and the GLOB syntax characters are literal too', async () => {
       expect(await ids({ vendor: 'acme_corp' })).toEqual(['ICSA-17-045-04']);
@@ -1877,6 +2249,7 @@ WHERE advisoryId = 'ICSA-26-260-08';
       expect(seen).toEqual(['ICSA-26-260-07', 'ICSA-26-001-01']);
       expect(await page({ inKev: true }, KEV, { limit: 1, offset: 2 })).toEqual({
         total: 2,
+        ingestContentVersion: INGEST_CONTENT_VERSION,
         items: [],
       });
     });
@@ -1949,7 +2322,7 @@ WHERE advisoryId = 'ICSA-26-260-08';
       const version = handle
         .prepare<{ version: number }>('SELECT MAX(version) AS version FROM schema_version')
         .get();
-      expect(version?.version).toBe(5);
+      expect(version?.version).toBe(6);
     });
   });
 

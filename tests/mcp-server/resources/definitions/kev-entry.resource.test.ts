@@ -16,6 +16,7 @@ import {
   KEV_FEED_URL,
   resetKevCatalog,
 } from '@/services/kev-catalog/kev-catalog-service.js';
+import { resetKevHistory } from '@/services/kev-catalog/kev-history-service.js';
 import { buildKevFeedBody } from '../../../fixtures/kev-feed.js';
 
 /* `resource()`'s ResourceDefinition types `params` as optional (the generic
@@ -63,11 +64,11 @@ async function readKevResource(cveId: string): Promise<unknown> {
   return response.json();
 }
 
-async function loadCatalog() {
+async function loadCatalog(extraRecords: unknown[] = []) {
   const http = createFetchMock([
     {
       match: KEV_FEED_URL,
-      respond: new Response(buildKevFeedBody(), {
+      respond: new Response(buildKevFeedBody(extraRecords), {
         headers: { 'content-type': 'application/json' },
       }),
     },
@@ -92,6 +93,7 @@ describe('cisa://kev/{cveId} resource', () => {
 
   afterEach(() => {
     resetKevCatalog();
+    resetKevHistory();
   });
 
   it('returns a KEV record, the same shape cisa_check_cve_status returns', async () => {
@@ -103,6 +105,7 @@ describe('cisa://kev/{cveId} resource', () => {
     expect(result.vendorProject).toBe('Acme Corp');
     expect(kevEntryResource.output?.parse(result)).toMatchObject({
       kevFreshness: { stale: false },
+      kevHistory: { start: '2025-01-27', stale: false },
     });
   });
 
@@ -214,5 +217,69 @@ describe('cisa://kev/{cveId} resource', () => {
     expect(matches).toBeDefined();
     expect(matches?.every((id) => id.startsWith('CVE-2026'))).toBe(true);
     expect(matches).toContain('CVE-2026-00001');
+  });
+
+  it('returns a removed KEV entry with removedOn, lastDueDate, revisions, and kevHistory instead of kev_entry_not_found', async () => {
+    await loadCatalog();
+    const response = (await readKevResource('CVE-2025-6264')) as {
+      result?: { contents?: Array<{ text?: string }> };
+      error?: unknown;
+    };
+    expect(response.error).toBeUndefined();
+    const payload = JSON.parse(response.result?.contents?.[0]?.text ?? '{}') as Record<
+      string,
+      unknown
+    >;
+    expect(payload).toMatchObject({
+      cveId: 'CVE-2025-6264',
+      inKev: false,
+      removedOn: '2025-10-22',
+      lastDueDate: '2025-11-04',
+      kevFreshness: { stale: false },
+      kevHistory: {
+        start: '2025-01-27',
+        through: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/),
+        stale: false,
+      },
+    });
+    expect(payload.revisions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          changedOn: '2025-10-14',
+          field: 'knownRansomwareCampaignUse',
+          from: 'Unknown',
+          to: 'Known',
+        }),
+      ]),
+    );
+  });
+
+  it('returns revisions on a re-added in-KEV entry without removedOn', async () => {
+    await loadCatalog([
+      {
+        cveID: 'CVE-2026-1281',
+        vendorProject: 'Ivanti',
+        product: 'Endpoint Manager Mobile',
+        vulnerabilityName: 'Ivanti EPMM Code Injection Vulnerability',
+        dateAdded: '2026-01-29',
+        shortDescription: 'Ivanti EPMM contains a code injection vulnerability.',
+        requiredAction: 'Apply updates.',
+        dueDate: '2026-02-01',
+        knownRansomwareCampaignUse: 'Unknown',
+        forensicTriage: 'No',
+        notes: 'https://nvd.nist.gov/vuln/detail/CVE-2026-1281',
+        cwes: ['CWE-94'],
+      },
+    ]);
+    const result = await kevEntryResource.handler(
+      kevParams.parse({ cveId: 'CVE-2026-1281' }),
+      createMockContext(new URL('cisa://kev/CVE-2026-1281')),
+    );
+    expect(result.inKev).toBe(true);
+    expect(result.removedOn).toBeUndefined();
+    expect(result.revisions).toEqual([
+      expect.objectContaining({ field: 'catalogMembership', from: 'listed', to: 'removed' }),
+      expect.objectContaining({ field: 'catalogMembership', from: 'removed', to: 'listed' }),
+    ]);
   });
 });

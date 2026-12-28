@@ -9,22 +9,28 @@
 import { z } from '@cyanheads/mcp-ts-core';
 import { describe, expect, it } from 'vitest';
 import {
+  AdvisoryHeaderSchema,
   AdvisoryOutlineSectionSchema,
   AdvisoryVulnerabilitySchema,
+  AdvisoryVulnerabilitySummarySchema,
   advisoryCves,
+  advisoryKevCves,
   cvesNarrowingHint,
   extractAdvisorySections,
   isEmptySection,
   presentSections,
   renderAdvisoryAcknowledgments,
   renderAdvisoryHeader,
+  renderAdvisoryIndexMetadata,
   renderAdvisoryNotes,
   renderAdvisoryProducts,
   renderAdvisoryReferences,
   renderAdvisoryRevisions,
   renderAdvisorySummary,
   renderAdvisoryVulnerabilities,
+  renderAdvisoryVulnerabilitySummaries,
   renderOutlineCves,
+  summarizeAdvisoryVulnerabilities,
 } from '@/mcp-server/schemas/advisory.js';
 import { normalizeAdvisory } from '@/services/csaf-mirror/normalize.js';
 import { FULL_ADVISORY, GROUPED_ADVISORY, SPARSE_ADVISORY } from '../../fixtures/csaf-documents.js';
@@ -131,8 +137,36 @@ describe('cvesNarrowingHint / renderOutlineCves', () => {
 
   it('points at cves only when the vulnerabilities section alone overflows the budget', () => {
     expect(cvesNarrowingHint(sections, 24_000)).toContain('30000 bytes; pass cves');
+    expect(cvesNarrowingHint(sections, 24_000)).not.toContain('vulnerabilityDetail');
     expect(cvesNarrowingHint(sections, 30_000)).toBe('');
     expect(cvesNarrowingHint([{ name: 'products', bytes: 90_000 }], 24_000)).toBe('');
+  });
+
+  it('appends vulnerabilityDetail "summary" guidance when the outlined advisory covers more than 20 CVEs', () => {
+    const twenty = Array.from({ length: 20 }, (_, i) => `CVE-2026-${10000 + i}`);
+    const twentyOne = [...twenty, 'CVE-2026-10020'];
+
+    const atBoundary = cvesNarrowingHint(
+      [{ name: 'vulnerabilities', bytes: 30_000, cves: twenty }],
+      24_000,
+    );
+    expect(atBoundary).toContain('30000 bytes; pass cves');
+    expect(atBoundary).not.toContain('vulnerabilityDetail');
+
+    const overBoundary = cvesNarrowingHint(
+      [{ name: 'vulnerabilities', bytes: 30_000, cves: twentyOne }],
+      24_000,
+    );
+    expect(overBoundary).toContain('30000 bytes; pass cves');
+    expect(overBoundary).toContain('vulnerabilityDetail: "summary"');
+    expect(overBoundary).toContain('21 CVEs');
+
+    const underBytesOverCves = cvesNarrowingHint(
+      [{ name: 'vulnerabilities', bytes: 10_000, cves: twentyOne }],
+      24_000,
+    );
+    expect(underBytesOverCves).not.toContain('10000 bytes');
+    expect(underBytesOverCves).toContain('vulnerabilityDetail: "summary"');
   });
 
   it('renders the vulnerabilities CVE IDs, and nothing for an outline without them', () => {
@@ -192,9 +226,65 @@ describe('renderAdvisoryHeader', () => {
     const lines = renderAdvisoryHeader(doc.advisory).join('\n');
     expect(lines).toContain('ICSA-26-260-07');
     expect(lines).toContain('Acme Widgets PLC Remote Code Execution');
+    expect(lines).toContain('**Published:** 2026-09-17');
+    expect(lines).toContain('**Initial release date (CSAF):** 2026-09-17T12:00:00.000000Z');
     expect(lines).toContain('coordinator');
     expect(lines).toContain('Authored by CISA');
     expect(lines).toContain('cite the source when redistributing');
+  });
+
+  it('renders and Markdown-escapes initialReleaseDate separately from published', () => {
+    const doc = normalizeAdvisory(FULL_ADVISORY, '2026/icsa-26-260-07.json');
+    if (!doc) throw new Error('expected a normalized document');
+    const header = AdvisoryHeaderSchema.parse({
+      ...doc.advisory,
+      published: '2026-11-12',
+      initialReleaseDate: '2026-10-30T00:00:00Z <vendor> *date*',
+      kevCves: ['CVE-2026-12345'],
+    });
+    const lines = renderAdvisoryHeader(header, {
+      indexCheckpoint: '2026-11-12T07:00:00Z *ck*',
+      indexLastSyncedAt: null,
+    });
+    const markdown = lines.join('\n');
+    const html = markdownHtml(markdown);
+    expect(html).toContain('<strong>Published:</strong> 2026-11-12');
+    expect(html).toContain(
+      '<strong>Initial release date (CSAF):</strong> 2026-10-30T00:00:00Z &lt;vendor&gt; *date*',
+    );
+    expect(html).toContain('<strong>In KEV (1):</strong> CVE-2026-12345');
+    expect(html).toContain(
+      '<strong>Index checkpoint:</strong> 2026-11-12T07:00:00Z *ck* · <strong>Index last synced:</strong> never',
+    );
+    expect(html).not.toContain('<em>date</em>');
+    expect(html).not.toContain('<em>ck</em>');
+    const webLine = lines.findIndex((line) => line.startsWith('**Web:**'));
+    const indexLine = lines.findIndex((line) => line.startsWith('**Index checkpoint:**'));
+    expect(indexLine).toBe(webLine + 1);
+  });
+
+  it('renders In KEV (0) when kevCves is empty and omits the line when kevCves is absent', () => {
+    const doc = normalizeAdvisory(FULL_ADVISORY, '2026/icsa-26-260-07.json')!;
+    expect(renderAdvisoryHeader(doc.advisory).join('\n')).not.toContain('**In KEV');
+    expect(renderAdvisoryHeader({ ...doc.advisory, kevCves: [] }).join('\n')).toContain(
+      '**In KEV (0):** none of its CVEs',
+    );
+  });
+
+  it('renderAdvisoryIndexMetadata escapes special characters and formats null as none/never', () => {
+    const escaped = markdownHtml(
+      renderAdvisoryIndexMetadata({
+        indexCheckpoint: '<b>2026</b> *raw*',
+        indexLastSyncedAt: '_sync_',
+      }),
+    );
+    expect(escaped).toContain(
+      '<strong>Index checkpoint:</strong> &lt;b&gt;2026&lt;/b&gt; *raw* · <strong>Index last synced:</strong> _sync_',
+    );
+    expect(escaped).not.toContain('<em>');
+    expect(renderAdvisoryIndexMetadata({ indexCheckpoint: null, indexLastSyncedAt: null })).toBe(
+      '**Index checkpoint:** none · **Index last synced:** never',
+    );
   });
 });
 
@@ -333,6 +423,118 @@ describe('renderAdvisoryVulnerabilities', () => {
     if (!doc) throw new Error('expected a normalized document');
     const lines = renderAdvisoryVulnerabilities(doc.vulnerabilities).join('\n');
     expect(lines).toContain('none published for this entry');
+  });
+});
+
+describe('advisoryKevCves / summarizeAdvisoryVulnerabilities / renderAdvisoryVulnerabilitySummaries', () => {
+  it('returns KEV-listed CVEs deduplicated in ascending order, or [] when none match', () => {
+    const doc = normalizeAdvisory(
+      {
+        ...SPARSE_ADVISORY,
+        vulnerabilities: [
+          { ...SPARSE_ADVISORY.vulnerabilities[1], cve: 'CVE-2026-99999' },
+          { ...SPARSE_ADVISORY.vulnerabilities[0], cve: 'CVE-2025-00001' },
+          { ...SPARSE_ADVISORY.vulnerabilities[1], cve: 'CVE-2026-99999' },
+        ],
+      },
+      '2026/icsa-26-260-07.json',
+    )!;
+    const kev = new Map([
+      ['CVE-2026-99999', true],
+      ['CVE-2025-00001', true],
+    ]);
+    expect(advisoryKevCves(doc, kev)).toEqual(['CVE-2025-00001', 'CVE-2026-99999']);
+    expect(advisoryKevCves(doc, new Map())).toEqual([]);
+  });
+
+  it('projects v3, v2-only, tied v2/v3, unscored, deduplicated remediations, and KEV loaded vs unloaded', () => {
+    const doc = normalizeAdvisory(FULL_ADVISORY, '2026/icsa-26-260-07.json')!;
+    const v3 = doc.vulnerabilities[0]!;
+    const sparse = normalizeAdvisory(SPARSE_ADVISORY, '2014/icsa-14-035-01.json')!;
+    const v2Only = sparse.vulnerabilities[0]!;
+    const unscored = sparse.vulnerabilities[1]!;
+    const tiedV2First = {
+      ...v3,
+      cve: 'CVE-2026-55555',
+      title: 'Tied <b>score</b> *test*',
+      scores: [
+        {
+          version: '2.0',
+          baseScore: 7.5,
+          baseSeverity: 'HIGH',
+          severityDerived: true,
+          vectorString: 'AV:N/AC:L/Au:N/C:P/I:P/A:P',
+          productIds: ['P1'],
+        },
+        {
+          version: '3.1',
+          baseScore: 7.5,
+          baseSeverity: 'HIGH',
+          severityDerived: false,
+          vectorString: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H',
+          productIds: ['P1'],
+        },
+      ],
+      remediations: [
+        { category: 'workaround', details: 'a', productIds: ['P1'] },
+        { category: 'vendor_fix', details: 'b', productIds: ['P1'] },
+        { category: 'workaround', details: 'c', productIds: ['P1'] },
+      ],
+    };
+
+    const withKev = summarizeAdvisoryVulnerabilities(
+      [v3, v2Only, unscored, tiedV2First],
+      new Map([['CVE-2026-12345', true]]),
+    );
+    for (const item of withKev) AdvisoryVulnerabilitySummarySchema.parse(item);
+    expect(withKev).toEqual([
+      {
+        cve: 'CVE-2026-12345',
+        cweId: 'CWE-20',
+        title: 'Improper Input Validation',
+        maxScore: 9.8,
+        maxSeverity: 'CRITICAL',
+        inKev: true,
+        remediationCategories: ['vendor_fix'],
+      },
+      {
+        cve: 'CVE-2014-0001',
+        maxScore: 7.8,
+        maxSeverity: 'HIGH',
+        severityDerived: true,
+        inKev: false,
+        remediationCategories: [],
+      },
+      {
+        cve: 'CVE-2014-0002',
+        inKev: false,
+        remediationCategories: [],
+      },
+      {
+        cve: 'CVE-2026-55555',
+        cweId: 'CWE-20',
+        title: 'Tied <b>score</b> *test*',
+        maxScore: 7.5,
+        maxSeverity: 'HIGH',
+        inKev: false,
+        remediationCategories: ['workaround', 'vendor_fix'],
+      },
+    ]);
+
+    const withoutKev = summarizeAdvisoryVulnerabilities([v3, v2Only]);
+    expect(withoutKev[0]).not.toHaveProperty('inKev');
+    expect(withoutKev[1]).not.toHaveProperty('inKev');
+
+    const html = markdownHtml(renderAdvisoryVulnerabilitySummaries(withKev).join('\n'));
+    expect(html).toContain('Tied &lt;b&gt;score&lt;/b&gt; *test*');
+    expect(html).not.toContain('<b>score</b>');
+    expect(html).not.toContain('<em>test</em>');
+    expect(html).toContain('7.8 HIGH (band derived)');
+    expect(html).toContain('<strong>CVSS:</strong> unscored');
+    expect(html).toContain('<strong>In KEV:</strong> yes');
+    expect(html).toContain('<strong>In KEV:</strong> no');
+    expect(html).toContain('workaround, vendor_fix');
+    expect(html).toContain('<strong>Remediations:</strong> none');
   });
 });
 

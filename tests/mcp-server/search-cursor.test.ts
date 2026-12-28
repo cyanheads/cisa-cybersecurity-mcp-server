@@ -76,4 +76,35 @@ describe('searchCursor', () => {
   ])('rejects invalid encoding or position %s', (token) => {
     expect(() => scope.offset(token, rejectCursor)).toThrow('invalid_cursor');
   });
+
+  it('binds changedFrom and changedTo into cisa_search_kev cursor scopes', () => {
+    const windowed = searchCursor('cisa_search_kev', {
+      changedFrom: '2025-10-01',
+      changedTo: '2025-10-31',
+      sortBy: 'dateAdded',
+      order: 'desc',
+    });
+    const token = windowed.next(25, 25);
+    expect(windowed.offset(token, rejectCursor)).toBe(25);
+
+    const differentFrom = searchCursor('cisa_search_kev', {
+      changedFrom: '2025-10-02',
+      changedTo: '2025-10-31',
+      sortBy: 'dateAdded',
+      order: 'desc',
+    });
+    const differentTo = searchCursor('cisa_search_kev', {
+      changedFrom: '2025-10-01',
+      changedTo: '2025-11-01',
+      sortBy: 'dateAdded',
+      order: 'desc',
+    });
+    const omittedWindow = searchCursor('cisa_search_kev', {
+      sortBy: 'dateAdded',
+      order: 'desc',
+    });
+    expect(() => differentFrom.offset(token, rejectCursor)).toThrow('invalid_cursor');
+    expect(() => differentTo.offset(token, rejectCursor)).toThrow('invalid_cursor');
+    expect(() => omittedWindow.offset(token, rejectCursor)).toThrow('invalid_cursor');
+  });
 });

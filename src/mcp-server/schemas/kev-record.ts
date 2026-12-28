@@ -16,7 +16,12 @@ import { normalizeIdSeparators } from '@/mcp-server/schemas/normalize-id-separat
 import { renderUrl } from '@/mcp-server/schemas/render-url.js';
 import { CVE_ID_REGEX, CWE_ID_REGEX } from '@/reference/vulnerability-identifiers.js';
 import { daysBetween } from '@/services/kev-catalog/parse.js';
-import type { KevRecord } from '@/services/kev-catalog/types.js';
+import {
+  KEV_REVISION_FIELDS,
+  type KevRecord,
+  type KevRemovedEntry,
+  type KevRevision,
+} from '@/services/kev-catalog/types.js';
 
 const identifier = z.string().trim().toUpperCase().overwrite(normalizeIdSeparators);
 
@@ -58,6 +63,43 @@ export const KevReferenceSchema = z
   })
   .describe('One reference URL parsed from the entry notes.');
 
+/** One recorded post-addition change to a KEV entry. */
+export const KevRevisionSchema = z
+  .object({
+    catalogVersion: z
+      .string()
+      .describe('Catalog version string of the snapshot where the change appeared.'),
+    changedOn: z
+      .string()
+      .regex(ISO_DATE_REGEX)
+      .describe('UTC commit date when the revision appeared in cisagov/kev-data, YYYY-MM-DD.'),
+    field: z.enum(KEV_REVISION_FIELDS).describe('Which tracked field changed.'),
+    from: z.string().describe('Previous trimmed value before this revision.'),
+    to: z.string().describe('New trimmed value recorded by this revision.'),
+  })
+  .describe('One recorded post-addition revision to a KEV entry.');
+
+/** The inferred output shape of {@link KevRevisionSchema}. */
+export type KevRevisionOutput = z.infer<typeof KevRevisionSchema>;
+
+/** One CVE currently removed from the KEV catalog during the tracked history window. */
+export const KevRemovedEntrySchema = z
+  .object({
+    cveId: z.string().regex(CVE_ID_REGEX).describe('The removed CVE identifier.'),
+    removedOn: z
+      .string()
+      .regex(ISO_DATE_REGEX)
+      .describe('UTC commit date when the entry left the KEV catalog, YYYY-MM-DD.'),
+    lastDueDate: z
+      .string()
+      .regex(ISO_DATE_REGEX)
+      .describe('Federal remediation due date the entry last carried before removal, YYYY-MM-DD.'),
+  })
+  .describe('One CVE removed from the KEV catalog during the tracked history window.');
+
+/** The inferred output shape of {@link KevRemovedEntrySchema}. */
+export type KevRemovedEntryOutput = z.infer<typeof KevRemovedEntrySchema>;
+
 /** A KEV entry as every KEV surface on this server returns it. */
 export const KevRecordSchema = z
   .object({
@@ -65,6 +107,20 @@ export const KevRecordSchema = z
     inKev: z
       .boolean()
       .describe('Whether the CVE is in the KEV catalog. False is a normal result, not an error.'),
+    removedOn: z
+      .string()
+      .regex(ISO_DATE_REGEX)
+      .optional()
+      .describe(
+        'UTC commit date when a formerly listed entry was removed from the KEV catalog, YYYY-MM-DD. Present only on removed entries (inKev false).',
+      ),
+    lastDueDate: z
+      .string()
+      .regex(ISO_DATE_REGEX)
+      .optional()
+      .describe(
+        'Federal remediation due date a removed entry last carried before leaving the catalog, YYYY-MM-DD. Present only on removed entries (inKev false).',
+      ),
     dateAdded: z
       .string()
       .regex(ISO_DATE_REGEX)
@@ -144,9 +200,15 @@ export const KevRecordSchema = z
       .describe(
         'Absolute URL of the KEV catalog page for this CVE. Absent under detail "summary".',
       ),
+    revisions: z
+      .array(KevRevisionSchema)
+      .optional()
+      .describe(
+        'Recorded post-addition changes to dueDate, requiredAction, knownRansomwareCampaignUse, forensicTriage, or catalogMembership since 2025-01-27, oldest first. Omitted when empty. Absent under detail "summary".',
+      ),
   })
   .describe(
-    'One KEV catalog entry, or a not-in-KEV result carrying only cveId and inKev. Under detail "summary" in cisa_check_cve_status or cisa_search_kev, an entry carries only cveId, inKev, the dates and deadline status, directive, vendor and product labels, and the ransomware and forensic-triage flags.',
+    'One KEV catalog entry, a removed entry carrying inKev false with removedOn and lastDueDate (plus prior revisions under full), or a not-in-KEV result carrying only cveId and inKev. Under detail "summary" in cisa_check_cve_status or cisa_search_kev, an in-KEV entry carries only cveId, inKev, the dates and deadline status, directive, vendor and product labels, and the ransomware and forensic-triage flags, while a removed entry keeps removedOn and lastDueDate and omits revisions.',
   );
 
 /** The inferred output shape of {@link KevRecordSchema}. */
@@ -154,10 +216,14 @@ export type KevRecordOutput = z.infer<typeof KevRecordSchema>;
 
 /** Wire disclosure shared by the KEV summary projections. */
 export const KEV_SUMMARY_NOTE =
-  'summary — in-KEV results omit requiredAction, vulnerabilityName, shortDescription, cwes, references, notesCommentary, and kevUrl. Call again with detail "full" to restore them.';
+  'summary — in-KEV results omit requiredAction, vulnerabilityName, shortDescription, cwes, references, notesCommentary, kevUrl, and revisions (removed entries keep removedOn and lastDueDate but omit revisions). Call again with detail "full" to restore them.';
 
 /** Project a domain record into the output shape, resolving the date-dependent fields. */
-export function toKevRecordOutput(record: KevRecord, asOf: string): KevRecordOutput {
+export function toKevRecordOutput(
+  record: KevRecord,
+  asOf: string,
+  revisions?: readonly KevRevision[],
+): KevRecordOutput {
   const daysUntilDue = daysBetween(asOf, record.dueDate);
   return {
     cveId: record.cveId,
@@ -178,14 +244,15 @@ export function toKevRecordOutput(record: KevRecord, asOf: string): KevRecordOut
     references: record.references,
     ...(record.notesCommentary ? { notesCommentary: record.notesCommentary } : {}),
     kevUrl: record.kevUrl,
+    ...(revisions && revisions.length > 0 ? { revisions: [...revisions] } : {}),
   };
 }
 
 /**
  * The triage view KEV search and status checks return under `detail: "summary"`:
  * identity, deadline and overdue status, directive, CISA's labels, and the two
- * tier flags, in full-record order. It drops the prose, CWEs, references, and
- * the catalog URL, which is derivable from the CVE ID.
+ * tier flags, in full-record order. It drops the prose, CWEs, references,
+ * revisions, and the catalog URL, which is derivable from the CVE ID.
  */
 export function toKevRecordSummary(record: KevRecord, asOf: string): KevRecordOutput {
   return {
@@ -203,15 +270,53 @@ export function toKevRecordSummary(record: KevRecord, asOf: string): KevRecordOu
   };
 }
 
+/** A previously listed CVE removed from the KEV catalog during tracked history. */
+export function toRemovedKevOutput(
+  removed: KevRemovedEntry,
+  revisions?: readonly KevRevision[],
+): KevRecordOutput {
+  return {
+    cveId: removed.cveId,
+    inKev: false,
+    removedOn: removed.removedOn,
+    lastDueDate: removed.lastDueDate,
+    ...(revisions && revisions.length > 0 ? { revisions: [...revisions] } : {}),
+  };
+}
+
 /** A not-in-KEV result — a normal answer, not an error. */
 export function toMissingKevOutput(cveId: string): KevRecordOutput {
   return { cveId, inKev: false };
+}
+
+function renderKevRevisions(revisions: readonly KevRevisionOutput[]): string[] {
+  const lines: string[] = ['**Revisions:**'];
+  for (const revision of revisions) {
+    lines.push(
+      `- ${revision.changedOn} (${escapeMarkdownInline(revision.catalogVersion)}) \`${revision.field}\`: ${escapeMarkdownInline(revision.from)} → ${escapeMarkdownInline(revision.to)}`,
+    );
+  }
+  return lines;
+}
+
+/** Render one removed KEV entry in `cisa_search_kev`'s change-window list. */
+export function renderKevRemovedEntry(entry: KevRemovedEntryOutput): string {
+  return `- ${entry.cveId} — removed ${entry.removedOn} (last due date: ${entry.lastDueDate})`;
 }
 
 /** Render one KEV record as markdown, covering every field the schema carries. */
 export function renderKevRecord(record: KevRecordOutput): string[] {
   const lines: string[] = [`### ${record.cveId}`];
   if (!record.inKev) {
+    if (record.removedOn) {
+      lines.push(
+        `**In KEV:** no — removed from the catalog on ${record.removedOn} (last due date: ${record.lastDueDate ?? 'unknown'}).`,
+      );
+      if (record.revisions && record.revisions.length > 0) {
+        lines.push(...renderKevRevisions(record.revisions));
+      }
+      return lines;
+    }
     lines.push('**In KEV:** no — absent from the held snapshot.');
     return lines;
   }
@@ -263,5 +368,13 @@ export function renderKevRecord(record: KevRecordOutput): string[] {
     }
   }
   if (record.kevUrl) lines.push(`**KEV catalog entry:** ${renderUrl(record.kevUrl)}`);
+  if (record.removedOn || record.lastDueDate) {
+    lines.push(
+      `**Removed:** ${record.removedOn ?? 'unknown'} · **Last due date:** ${record.lastDueDate ?? 'unknown'}`,
+    );
+  }
+  if (record.revisions && record.revisions.length > 0) {
+    lines.push(...renderKevRevisions(record.revisions));
+  }
   return lines;
 }
