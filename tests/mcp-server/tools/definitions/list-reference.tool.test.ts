@@ -8,6 +8,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { validateDefinitions } from '@cyanheads/mcp-ts-core/linter';
 import {
   createFetchMock,
   createMockContext,
@@ -15,8 +16,10 @@ import {
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { listReferenceTool } from '@/mcp-server/tools/definitions/list-reference.tool.js';
+import { BUNDLED_KEV_HISTORY } from '@/reference/kev-history-data.js';
 import { REFERENCE_TOPICS } from '@/reference/tables.js';
 import {
+  FEED_URLS,
   getCisaFeeds,
   initCisaFeeds,
   resetCisaFeeds,
@@ -34,12 +37,26 @@ import {
   resetKevCatalog,
 } from '@/services/kev-catalog/kev-catalog-service.js';
 import {
+  initKevHistory,
+  kevHistoryCommitsUrl,
+  resetKevHistory,
+} from '@/services/kev-catalog/kev-history-service.js';
+import { KEV_HISTORY_START, KEV_REVISION_FIELDS } from '@/services/kev-catalog/types.js';
+import {
   getVulnrichment,
   initVulnrichment,
   resetVulnrichment,
 } from '@/services/vulnrichment/vulnrichment-service.js';
 import { FULL_ADVISORY } from '../../../fixtures/csaf-documents.js';
 import { buildKevFeedBody } from '../../../fixtures/kev-feed.js';
+import {
+  buildAdvisoriesFeed,
+  buildAnalysisReportsFeed,
+  buildCybersecurityAdvisoriesFeed,
+  buildIcsAdvisoriesFeedWithOversizedItem,
+  buildIcsMedicalFeed,
+  buildRollingFeed,
+} from '../../../fixtures/rss-feeds.js';
 import { buildTarGzResponse } from '../../../fixtures/tar.js';
 import { DRIFTING_CATALOG_COUNT } from '../../../helpers/catalog-counts.js';
 import { firstText } from '../../../helpers/format-text.js';
@@ -49,11 +66,13 @@ describe('cisa_list_reference', () => {
 
   beforeEach(() => {
     resetKevCatalog();
+    resetKevHistory();
     resetCsafMirror();
     resetVulnrichment();
     resetCisaFeeds();
     dir = mkdtempSync(join(tmpdir(), 'list-reference-'));
     initKevCatalog({ refreshCron: '*/30 * * * *', timeoutMs: 5000 });
+    initKevHistory({ timeoutMs: 5000 });
     initCsafMirror({ mirrorPath: join(dir, 'csaf.sqlite3'), timeoutMs: 5000 });
     initVulnrichment({ cacheTtlSeconds: 21_600, timeoutMs: 5000 });
     initCisaFeeds({ cacheTtlSeconds: 900, timeoutMs: 5000 });
@@ -61,6 +80,7 @@ describe('cisa_list_reference', () => {
 
   afterEach(() => {
     resetKevCatalog();
+    resetKevHistory();
     resetCsafMirror();
     resetVulnrichment();
     resetCisaFeeds();
@@ -128,7 +148,7 @@ describe('cisa_list_reference', () => {
   });
 
   it.each([
-    ['sectors', 'Coverage begins in 2017'],
+    ['sectors', 'near-zero before 2017'],
     ['advisory_id_formats', 'Revision suffix'],
     ['severity_bands', 'How maxCvss is computed'],
   ])(
@@ -288,4 +308,296 @@ describe('cisa_list_reference', () => {
       `Last successful checkpoint: ${mirror?.lastSuccessfulCheckpoint}; failed documents: 1.`,
     );
   }, 20000);
+
+  it('topic sources lists all six CISA feeds with per-feed windowItems and accepts all six in cached windows on both surfaces', async () => {
+    const cold = await runToolContract(listReferenceTool, { topic: 'sources' });
+    expect(cold.isError).not.toBe(true);
+    expect(cold.structuredContent).toMatchObject({
+      entries: expect.arrayContaining([
+        expect.objectContaining({
+          key: 'feeds',
+          description: expect.stringContaining('cybersecurity_advisories'),
+        }),
+      ]),
+      sources: {
+        feeds: {
+          windowItems: 30,
+          available: [
+            { feed: 'advisories', windowItems: 30 },
+            { feed: 'alerts', windowItems: 30 },
+            { feed: 'ics', windowItems: 30 },
+            { feed: 'cybersecurity_advisories', windowItems: 10 },
+            { feed: 'analysis_reports', windowItems: 10 },
+            { feed: 'ics_medical', windowItems: 30 },
+          ],
+          cached: [],
+        },
+      },
+    });
+    const coldText = firstText(cold.content);
+    expect(coldText).not.toContain('exactly 30 items');
+    expect(coldText).toContain('`advisories`: 30 items');
+    expect(coldText).toContain('`alerts`: 30 items');
+    expect(coldText).toContain('`ics`: 30 items');
+    expect(coldText).toContain('`cybersecurity_advisories`: 10 items');
+    expect(coldText).toContain('`analysis_reports`: 10 items');
+    expect(coldText).toContain('`ics_medical`: 30 items');
+
+    const http = createFetchMock([
+      {
+        match: FEED_URLS.advisories,
+        respond: new Response(buildAdvisoriesFeed(), {
+          headers: { 'content-type': 'application/xml' },
+        }),
+      },
+      {
+        match: FEED_URLS.alerts,
+        respond: new Response(buildRollingFeed([2, 1]), {
+          headers: { 'content-type': 'application/xml' },
+        }),
+      },
+      {
+        match: FEED_URLS.ics,
+        respond: new Response(buildIcsAdvisoriesFeedWithOversizedItem(), {
+          headers: { 'content-type': 'application/xml' },
+        }),
+      },
+      {
+        match: FEED_URLS.cybersecurity_advisories,
+        respond: new Response(buildCybersecurityAdvisoriesFeed(), {
+          headers: { 'content-type': 'application/xml' },
+        }),
+      },
+      {
+        match: FEED_URLS.analysis_reports,
+        respond: new Response(buildAnalysisReportsFeed(), {
+          headers: { 'content-type': 'application/xml' },
+        }),
+      },
+      {
+        match: FEED_URLS.ics_medical,
+        respond: new Response(buildIcsMedicalFeed(), {
+          headers: { 'content-type': 'application/xml' },
+        }),
+      },
+    ]);
+    http.install();
+    try {
+      const ctx = createMockContext();
+      for (const feed of [
+        'advisories',
+        'alerts',
+        'ics',
+        'cybersecurity_advisories',
+        'analysis_reports',
+        'ics_medical',
+      ] as const) {
+        await getCisaFeeds().window(feed, ctx);
+      }
+    } finally {
+      http.restore();
+    }
+
+    const warm = await runToolContract(listReferenceTool, { topic: 'sources' });
+    expect(warm.isError).not.toBe(true);
+    expect(warm.structuredContent).toMatchObject({
+      sources: {
+        feeds: {
+          windowItems: 30,
+          cached: [
+            'advisories',
+            'alerts',
+            'ics',
+            'cybersecurity_advisories',
+            'analysis_reports',
+            'ics_medical',
+          ].map((feed) =>
+            expect.objectContaining({
+              feed,
+              oldest: expect.any(String),
+              newest: expect.any(String),
+              fetchedAt: expect.any(String),
+            }),
+          ),
+        },
+      },
+    });
+    const warmText = firstText(warm.content);
+    for (const feed of [
+      'advisories',
+      'alerts',
+      'ics',
+      'cybersecurity_advisories',
+      'analysis_reports',
+      'ics_medical',
+    ]) {
+      expect(warmText).toContain(`Cached \`${feed}\`:`);
+    }
+  });
+
+  it('topic sources exposes kevHistory on both surfaces, including stale refresh state', async () => {
+    const fresh = await runToolContract(listReferenceTool, { topic: 'sources' });
+    expect(fresh.isError).not.toBe(true);
+    expect(fresh.structuredContent).toMatchObject({
+      entries: expect.arrayContaining([
+        expect.objectContaining({
+          key: 'kev',
+          description: expect.stringContaining('kevHistory'),
+        }),
+      ]),
+      sources: {
+        kev: {
+          kevHistory: {
+            start: KEV_HISTORY_START,
+            through: BUNDLED_KEV_HISTORY.through,
+            stale: false,
+          },
+        },
+      },
+    });
+    const freshText = firstText(fresh.content);
+    expect(freshText).toContain(
+      `**KEV history:** ${KEV_HISTORY_START} through ${BUNDLED_KEV_HISTORY.through}, stale: no.`,
+    );
+
+    const history = initKevHistory({ timeoutMs: 5000 });
+    const http = createFetchMock([
+      {
+        match: kevHistoryCommitsUrl(BUNDLED_KEV_HISTORY.lastCommitDate),
+        respond: () =>
+          new Response('rate limited', { status: 429, headers: { 'retry-after': '60' } }),
+      },
+    ]);
+    http.install();
+    try {
+      await history.refresh();
+    } finally {
+      http.restore();
+    }
+
+    const stale = await runToolContract(listReferenceTool, { topic: 'sources' });
+    expect(stale.isError).not.toBe(true);
+    expect(stale.structuredContent).toMatchObject({
+      sources: {
+        kev: {
+          kevHistory: {
+            start: KEV_HISTORY_START,
+            through: BUNDLED_KEV_HISTORY.through,
+            stale: true,
+          },
+        },
+      },
+    });
+    const staleText = firstText(stale.content);
+    expect(staleText).toContain(
+      `**KEV history:** ${KEV_HISTORY_START} through ${BUNDLED_KEV_HISTORY.through}, stale: yes.`,
+    );
+    expect(staleText).toContain('The latest history refresh did not complete');
+  });
+
+  it('topic kev_fields documents revisions, removedOn, and lastDueDate without the old additions-only claim', async () => {
+    const result = await runToolContract(listReferenceTool, { topic: 'kev_fields' });
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      entries: expect.arrayContaining([
+        expect.objectContaining({
+          key: 'dateAdded',
+          description: expect.stringContaining('cisagov/kev-data'),
+        }),
+        expect.objectContaining({
+          key: 'revisions',
+          values: [...KEV_REVISION_FIELDS],
+          description: expect.stringContaining(KEV_HISTORY_START),
+        }),
+        expect.objectContaining({
+          key: 'removedOn',
+          description: expect.stringContaining('CC0-1.0'),
+        }),
+        expect.objectContaining({
+          key: 'lastDueDate',
+          description: expect.stringContaining('removedOn'),
+        }),
+      ]),
+    });
+    const text = firstText(result.content);
+    expect(text).not.toContain('indistinguishable from an unchanged one');
+    expect(text).toContain('`revisions`');
+    expect(text).toContain('`removedOn`');
+    expect(text).toContain('`lastDueDate`');
+    expect(text).toContain('cisagov/kev-data');
+    expect(text).toContain('CC0-1.0');
+    expect(text).toContain(KEV_HISTORY_START);
+    for (const field of KEV_REVISION_FIELDS) {
+      expect(text).toContain(field);
+    }
+  });
+
+  it('topic ssvc_values documents cveState and distinguishes published unenriched CVEs from REJECTED CVEs', async () => {
+    const result = await runToolContract(listReferenceTool, { topic: 'ssvc_values' });
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      entries: expect.arrayContaining([
+        expect.objectContaining({
+          key: 'cveState',
+          label: 'CVE metadata state',
+          values: ['PUBLISHED', 'REJECTED'],
+          description: expect.stringContaining('rejectedReason'),
+        }),
+        expect.objectContaining({
+          key: 'coverage',
+          description: expect.stringContaining('REJECTED'),
+        }),
+      ]),
+    });
+    const text = firstText(result.content);
+    expect(text).toContain('CVE metadata state (`cveState`)');
+    expect(text).toContain('PUBLISHED, REJECTED');
+    expect(text).toContain('cveMetadata.state');
+    expect(text).toContain('rejectedReason');
+    expect(text).not.toMatch(DRIFTING_CATALOG_COUNT);
+  });
+
+  it('topic sectors reflects near-zero pre-2017 coverage with revised exceptions on both surfaces', async () => {
+    const result = await runToolContract(listReferenceTool, { topic: 'sectors' });
+    expect(result.isError).not.toBe(true);
+    const expectedCoverage =
+      'Near-zero coverage before 2017 (only rare revised advisories such as ICSA-12-349-01 and ICSA-15-335-03 carry a sector note), partial 2017 through 2022, complete from 2023. A sector filter excludes almost every pre-2017 advisory regardless of which sectors it affects.';
+    expect(result.structuredContent).toMatchObject({
+      entries: expect.arrayContaining([
+        expect.objectContaining({
+          key: 'coverage',
+          description: expectedCoverage,
+        }),
+      ]),
+    });
+    const text = firstText(result.content);
+    expect(text).toContain(expectedCoverage);
+    expect(text).not.toContain('Zero coverage before 2017');
+    expect(text).not.toContain('Coverage begins in 2017');
+    expect(text).not.toMatch(DRIFTING_CATALOG_COUNT);
+  });
+
+  it('topic advisory_id_formats distinguishes published (YY-DDD) from CSAF initialReleaseDate on both surfaces', async () => {
+    const result = await runToolContract(listReferenceTool, { topic: 'advisory_id_formats' });
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toHaveProperty(
+      'summary',
+      expect.stringContaining('initialReleaseDate'),
+    );
+    const text = firstText(result.content);
+    expect(text).toContain('initialReleaseDate');
+    expect(text).not.toMatch(DRIFTING_CATALOG_COUNT);
+  });
+
+  it('passes MCP definition lint with zero errors and zero warnings in default and strict portability modes', () => {
+    const standard = validateDefinitions({ tools: [listReferenceTool] });
+    expect(standard.errors).toEqual([]);
+    expect(standard.warnings).toEqual([]);
+    expect(standard.passed).toBe(true);
+
+    const strict = validateDefinitions({ tools: [listReferenceTool], portability: 'strict' });
+    expect(strict.errors).toEqual([]);
+    expect(strict.warnings).toEqual([]);
+    expect(strict.passed).toBe(true);
+  });
 });

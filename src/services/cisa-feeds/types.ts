@@ -4,8 +4,24 @@
  * @module services/cisa-feeds/types
  */
 
-/** The three published feeds, by the identifier `cisa_get_alerts` exposes. */
-export type FeedId = 'advisories' | 'alerts' | 'ics';
+/** Canonical feed identifiers exposed by `cisa_get_alerts`, in catalog order. */
+export const FEED_IDS = [
+  'advisories',
+  'alerts',
+  'ics',
+  'cybersecurity_advisories',
+  'analysis_reports',
+  'ics_medical',
+] as const;
+
+/** The six published feeds, by the identifier `cisa_get_alerts` exposes. */
+export type FeedId = (typeof FEED_IDS)[number];
+
+/** Upstream URL and rolling window ceiling for one CISA RSS feed. */
+export interface FeedMetadata {
+  readonly url: string;
+  readonly windowItems: number;
+}
 
 /** One normalized feed item. */
 export interface FeedItem {
@@ -13,7 +29,7 @@ export interface FeedItem {
   advisoryId?: string;
   /** Distinct citations from the title and uncapped description, in source order. */
   cves: string[];
-  /** Full normalized text retained only for truncated items without an advisory ID. */
+  /** Full Markdown description retained for every non-advisory item (short or truncated). */
   fullDescription?: string;
   /** The upstream node path (e.g. `/node/25513`) — not a URL and not a permalink. */
   guid: string;

@@ -7,18 +7,24 @@
 
 import { McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createFetchMock, createMockContext } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  FEED_IDS,
+  FEED_METADATA,
   FEED_URLS,
   getCisaFeeds,
   initCisaFeeds,
   resetCisaFeeds,
   SUMMARY_CAP,
+  UPSTREAM_WINDOW_SIZE,
 } from '@/services/cisa-feeds/cisa-feeds-service.js';
 import {
   buildAdvisoriesFeed,
+  buildAnalysisReportsFeed,
+  buildCybersecurityAdvisoriesFeed,
   buildEmptyChannelFeed,
   buildIcsAdvisoriesFeedWithOversizedItem,
+  buildIcsMedicalFeed,
 } from '../../fixtures/rss-feeds.js';
 
 describe('CisaFeedsService', () => {
@@ -29,6 +35,7 @@ describe('CisaFeedsService', () => {
 
   afterEach(() => {
     resetCisaFeeds();
+    vi.useRealTimers();
   });
 
   it('parses items, trims titles, and chains an advisory link into advisoryId', async () => {
@@ -77,6 +84,7 @@ describe('CisaFeedsService', () => {
           cves: [],
           summary: 'body',
           summaryTruncated: false,
+          fullDescription: 'body',
           pubDate: '',
           guid: '',
         },
@@ -86,6 +94,7 @@ describe('CisaFeedsService', () => {
           cves: [],
           summary: '',
           summaryTruncated: false,
+          fullDescription: '',
           pubDate: '',
           guid: '',
         },
@@ -301,4 +310,155 @@ describe('CisaFeedsService', () => {
       http.restore();
     }
   }, 20000);
+
+  it('rejects a mid-feed truncated RSS body lacking </rss> with retryable feed_unavailable and does not cache it', async () => {
+    vi.useFakeTimers();
+    const truncated = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<title>CISA Alerts</title>
+<item><title>First Alert</title><link>https://www.cisa.gov/news-events/alerts/first</link><description>First.</description><pubDate>Wed, 23 Dec 26 12:00:00 +0000</pubDate><guid>/node/1001</guid></item>
+<item><title>Second Alert</title><link>https://www.cisa.gov/news-events/alerts/second</link><description>Second.</description><pubDate>Tue, 22 Dec 26 12:00:00 +0000</pubDate><guid>/node/1002</guid></item>
+<item><title>Cut Mid-Item`;
+    const http = createFetchMock([
+      {
+        match: FEED_URLS.alerts,
+        respond: () =>
+          new Response(truncated, { headers: { 'content-type': 'application/rss+xml' } }),
+      },
+    ]);
+    http.install();
+    try {
+      const ctx = createMockContext();
+      const rejection = expect(getCisaFeeds().window('alerts', ctx)).rejects.toMatchObject({
+        data: { reason: 'feed_unavailable', retryable: true },
+      });
+      await vi.advanceTimersByTimeAsync(45_000);
+      await rejection;
+      expect(getCisaFeeds().state().cached).toEqual([]);
+      expect(http.calls.length).toBeGreaterThan(1);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('accepts a complete </rss> closing tag with trailing whitespace', async () => {
+    const http = createFetchMock([
+      {
+        match: FEED_URLS.alerts,
+        respond: new Response(
+          '<?xml version="1.0"?><rss version="2.0"><channel><title>Alerts</title><item><title>Ok</title><link>https://www.cisa.gov/news-events/alerts/ok</link><description>&lt;p&gt;Body&lt;/p&gt;</description><guid>/node/1</guid></item></channel></rss>   \n',
+        ),
+      },
+    ]);
+    http.install();
+    try {
+      const window = await getCisaFeeds().window('alerts', createMockContext());
+      expect(window.items).toHaveLength(1);
+      expect(window.items[0]?.fullDescription).toBe('Body');
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('serves the stale cached window instead of overwriting cache when a refresh returns truncated RSS', async () => {
+    vi.useFakeTimers();
+    initCisaFeeds({ cacheTtlSeconds: 0, timeoutMs: 5000 });
+    let truncated = false;
+    const partial = buildAdvisoriesFeed().slice(0, buildAdvisoriesFeed().lastIndexOf('</item>'));
+    const http = createFetchMock([
+      {
+        match: FEED_URLS.advisories,
+        respond: () => new Response(truncated ? partial : buildAdvisoriesFeed()),
+      },
+    ]);
+    http.install();
+    try {
+      const ctx = createMockContext();
+      const first = await getCisaFeeds().window('advisories', ctx);
+      expect(first.stale).toBe(false);
+      expect(first.items).toHaveLength(2);
+      truncated = true;
+      const pending = getCisaFeeds().window('advisories', ctx);
+      await vi.advanceTimersByTimeAsync(45_000);
+      const fallback = await pending;
+      expect(fallback.stale).toBe(true);
+      expect(fallback.items).toHaveLength(2);
+      expect(fallback.fetchedAt).toBe(first.fetchedAt);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('exposes metadata for all six feeds and caches cybersecurity_advisories, analysis_reports, and ics_medical independently', async () => {
+    expect(FEED_IDS).toEqual([
+      'advisories',
+      'alerts',
+      'ics',
+      'cybersecurity_advisories',
+      'analysis_reports',
+      'ics_medical',
+    ]);
+    expect(UPSTREAM_WINDOW_SIZE).toBe(30);
+    expect(FEED_METADATA.cybersecurity_advisories.windowItems).toBe(10);
+    expect(FEED_METADATA.analysis_reports.windowItems).toBe(10);
+    expect(FEED_METADATA.ics_medical.windowItems).toBe(30);
+    for (const id of FEED_IDS) {
+      expect(FEED_URLS[id]).toBe(FEED_METADATA[id].url);
+    }
+
+    const http = createFetchMock([
+      {
+        match: FEED_URLS.cybersecurity_advisories,
+        respond: () => new Response(buildCybersecurityAdvisoriesFeed()),
+      },
+      {
+        match: FEED_URLS.analysis_reports,
+        respond: () => new Response(buildAnalysisReportsFeed()),
+      },
+      {
+        match: FEED_URLS.ics_medical,
+        respond: () => new Response(buildIcsMedicalFeed()),
+      },
+    ]);
+    http.install();
+    try {
+      const ctx = createMockContext();
+      const csa = await getCisaFeeds().window('cybersecurity_advisories', ctx);
+      const mar = await getCisaFeeds().window('analysis_reports', ctx);
+      const med = await getCisaFeeds().window('ics_medical', ctx);
+
+      expect(csa.items).toHaveLength(10);
+      expect(csa.items[0]?.advisoryId).toBeUndefined();
+      expect(csa.items[0]?.pubDate).toBe('2026-10-19T19:18:07.000Z');
+      expect(csa.items[0]?.fullDescription).toContain(
+        'https://www.cisa.gov/sites/default/files/2026-10/aa26-293a.pdf',
+      );
+      // Short non-advisory item also retains Markdown fullDescription
+      expect(csa.items[1]?.summaryTruncated).toBe(false);
+      expect(csa.items[1]?.fullDescription).toBe('Advisory 9 details.');
+
+      expect(mar.items).toHaveLength(10);
+      expect(mar.oldest).toBe('2023-08-31T00:56:44.000Z');
+      expect(mar.items[0]?.advisoryId).toBeUndefined();
+      expect(mar.items[0]?.fullDescription).toContain('rule CISA_251165_02');
+
+      expect(med.items).toHaveLength(2);
+      expect(med.items[0]?.advisoryId).toBe('ICSMA-26-350-01');
+      expect(med.items[0]?.pubDate).toBe('2026-12-16T23:20:11.000Z');
+      expect(med.items[0]).not.toHaveProperty('fullDescription');
+      expect(med.items[1]?.advisoryId).toBe('ICSMA-25-296-01');
+      expect(med.items[1]).not.toHaveProperty('fullDescription');
+
+      const state = getCisaFeeds().state();
+      expect(state.windowItems).toBe(30);
+      expect(state.cached.map((c) => c.feed)).toEqual([
+        'cybersecurity_advisories',
+        'analysis_reports',
+        'ics_medical',
+      ]);
+      expect(http.calls).toHaveLength(3);
+    } finally {
+      http.restore();
+    }
+  });
 });

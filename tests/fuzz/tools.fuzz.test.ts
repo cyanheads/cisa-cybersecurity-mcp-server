@@ -71,21 +71,11 @@ beforeAll(async () => {
           },
         ]),
     },
-    {
-      match: FEED_URLS.advisories,
+    ...Object.values(FEED_URLS).map((url) => ({
+      match: url,
       respond: () =>
         new Response(buildAdvisoriesFeed(), { headers: { 'content-type': 'application/xml' } }),
-    },
-    {
-      match: FEED_URLS.alerts,
-      respond: () =>
-        new Response(buildAdvisoriesFeed(), { headers: { 'content-type': 'application/xml' } }),
-    },
-    {
-      match: FEED_URLS.ics,
-      respond: () =>
-        new Response(buildAdvisoriesFeed(), { headers: { 'content-type': 'application/xml' } }),
-    },
+    })),
     {
       /* Every Vulnrichment path lands under one prefix — a fast, deterministic
        * 404 for whatever CVE fuzzing generates, never live network. */

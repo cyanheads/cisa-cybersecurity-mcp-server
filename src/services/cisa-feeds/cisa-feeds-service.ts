@@ -5,8 +5,9 @@
  * feed is therefore fetched at most once per TTL window per process and the
  * parsed window is held in memory.
  *
- * Each feed is a rolling window of exactly 30 items with no history and no
- * pagination. That ceiling is the upstream's, not a server choice.
+ * Each feed is a fixed-size rolling window (10 or 30 items depending on the
+ * feed) with no history and no pagination. That ceiling is the upstream's, not
+ * a server choice.
  * @module services/cisa-feeds/cisa-feeds-service
  */
 
@@ -15,18 +16,65 @@ import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { withRetry, xmlParser } from '@cyanheads/mcp-ts-core/utils';
 import { CVE_ID_REGEX, identifierTokens } from '@/reference/vulnerability-identifiers.js';
 import { assertNotHtml, fetchUpstream, readUpstreamText } from '@/services/upstream-http.js';
-import { advisoryIdFromLink, normalizePubDate, stripFeedHtml } from './normalize.js';
-import type { FeedId, FeedItem, FeedsState, FeedWindow } from './types.js';
+import {
+  advisoryIdFromLink,
+  feedHtmlToMarkdown,
+  normalizePubDate,
+  stripFeedHtml,
+} from './normalize.js';
+import {
+  FEED_IDS,
+  type FeedId,
+  type FeedItem,
+  type FeedMetadata,
+  type FeedsState,
+  type FeedWindow,
+} from './types.js';
 
-/** The three published feeds, by the identifier the tool exposes. */
-export const FEED_URLS: Record<FeedId, string> = {
-  advisories: 'https://www.cisa.gov/cybersecurity-advisories/all.xml',
-  alerts: 'https://www.cisa.gov/cybersecurity-advisories/alerts.xml',
-  ics: 'https://www.cisa.gov/cybersecurity-advisories/ics-advisories.xml',
+export { FEED_IDS, type FeedId, type FeedMetadata };
+
+/** Upstream URL and rolling window ceiling for each published CISA RSS feed. */
+export const FEED_METADATA: Record<FeedId, FeedMetadata> = {
+  advisories: {
+    url: 'https://www.cisa.gov/cybersecurity-advisories/all.xml',
+    windowItems: 30,
+  },
+  alerts: {
+    url: 'https://www.cisa.gov/cybersecurity-advisories/alerts.xml',
+    windowItems: 30,
+  },
+  ics: {
+    url: 'https://www.cisa.gov/cybersecurity-advisories/ics-advisories.xml',
+    windowItems: 30,
+  },
+  cybersecurity_advisories: {
+    url: 'https://www.cisa.gov/cybersecurity-advisories/cybersecurity-advisories.xml',
+    windowItems: 10,
+  },
+  analysis_reports: {
+    url: 'https://www.cisa.gov/cybersecurity-advisories/analysis-reports.xml',
+    windowItems: 10,
+  },
+  ics_medical: {
+    url: 'https://www.cisa.gov/cybersecurity-advisories/ics-medical-advisories.xml',
+    windowItems: 30,
+  },
 };
 
-/** The rolling window size every feed serves. Upstream's ceiling, not a server choice. */
-export const UPSTREAM_WINDOW_SIZE = 30;
+/** The six published feeds, by the identifier the tool exposes. */
+export const FEED_URLS: Record<FeedId, string> = {
+  advisories: FEED_METADATA.advisories.url,
+  alerts: FEED_METADATA.alerts.url,
+  ics: FEED_METADATA.ics.url,
+  cybersecurity_advisories: FEED_METADATA.cybersecurity_advisories.url,
+  analysis_reports: FEED_METADATA.analysis_reports.url,
+  ics_medical: FEED_METADATA.ics_medical.url,
+};
+
+/** Largest upstream rolling window size across all feeds. */
+export const UPSTREAM_WINDOW_SIZE = Math.max(
+  ...FEED_IDS.map((id) => FEED_METADATA[id].windowItems),
+);
 
 /** Maximum characters in an item's summary. */
 export const SUMMARY_CAP = 1200;
@@ -65,7 +113,8 @@ function toFeedItem(raw: unknown): FeedItem | null {
   const title = text(raw.title).trim();
   if (title === '' && link === '') return null;
 
-  const summary = stripFeedHtml(text(raw.description));
+  const rawDescription = text(raw.description);
+  const summary = stripFeedHtml(rawDescription);
   const cves = new Set<string>();
   for (const field of [title, summary]) {
     for (const id of identifierTokens(field)) {
@@ -82,11 +131,19 @@ function toFeedItem(raw: unknown): FeedItem | null {
     pubDate: normalizePubDate(text(raw.pubDate)),
     summary: truncated ? `${summary.slice(0, SUMMARY_CAP - 1).trimEnd()}…` : summary,
     summaryTruncated: truncated,
-    ...(truncated && !advisoryId ? { fullDescription: summary } : {}),
+    ...(!advisoryId
+      ? { fullDescription: feedHtmlToMarkdown(rawDescription, { itemLink: link }) }
+      : {}),
     /* Upstream `guid` is a node path (`/node/25513`), not a URL and not a permalink. */
     guid: text(raw.guid).trim(),
     ...(advisoryId ? { advisoryId } : {}),
   };
+}
+
+/** Reject mid-stream truncated RSS bodies before `fast-xml-parser` can silently accept them. */
+function endsWithClosingRss(body: string): boolean {
+  const trimmed = body.trimEnd();
+  return trimmed.length >= 6 && trimmed.slice(-6).toLowerCase() === '</rss>';
 }
 
 export class CisaFeedsService {
@@ -149,6 +206,15 @@ export class CisaFeedsService {
           url,
         });
         assertNotHtml(body, response.headers.get('content-type'), 'xml', url);
+        if (!endsWithClosingRss(body)) {
+          throw serviceUnavailable(
+            `The CISA ${feed} feed body was truncated or is not a complete RSS document.`,
+            {
+              reason: 'feed_unavailable',
+              retryable: true,
+            },
+          );
+        }
 
         const parsed = await xmlParser.parse<unknown>(body, ctx);
         const rss = isRecord(parsed) && isRecord(parsed.rss) ? parsed.rss : undefined;

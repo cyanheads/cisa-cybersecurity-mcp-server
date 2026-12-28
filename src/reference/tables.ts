@@ -6,6 +6,7 @@
  * @module reference/tables
  */
 
+import { KEV_HISTORY_START, KEV_REVISION_FIELDS } from '@/services/kev-catalog/types.js';
 import { SEVERITY_BANDS } from './cvss.js';
 import { SECTOR_FILTER_VALUES } from './sectors.js';
 
@@ -118,8 +119,7 @@ export const REFERENCE_BLOCKS: Record<ReferenceTopic, ReferenceBlock> = {
       {
         key: 'dateAdded',
         label: 'Date added',
-        description:
-          'The date CISA added the entry, YYYY-MM-DD. The catalog records additions but carries no per-record modified timestamp, so an entry whose dueDate or requiredAction changed after it was added is indistinguishable from an unchanged one.',
+        description: `The date CISA added the entry, YYYY-MM-DD. The upstream KEV JSON feed itself carries no per-record modified timestamp; this server tracks post-addition revisions and removals separately from cisagov/kev-data (CC0-1.0) since ${KEV_HISTORY_START} and surfaces them via revisions, removedOn, lastDueDate, and changedFrom/changedTo.`,
       },
       {
         key: 'dueDate',
@@ -159,12 +159,28 @@ export const REFERENCE_BLOCKS: Record<ReferenceTopic, ReferenceBlock> = {
           "Which binding operational directive the entry cites in requiredAction or notes. Most entries cite neither, and this server reports null for those rather than inferring one from the entry's age.",
         values: ['BOD 26-04', 'BOD 22-01', 'none'],
       },
+      {
+        key: 'revisions',
+        label: 'Post-addition revisions',
+        description: `Oldest-first log of post-addition changes tracked since ${KEV_HISTORY_START} from cisagov/kev-data (CC0-1.0), carrying catalogVersion, changedOn (UTC commit date, YYYY-MM-DD), field, from, and to. Returned under detail "full" on cisa_check_cve_status, cisa_search_kev (filtered to changedFrom/changedTo when set), and cisa://kev/{cveId}; omitted when empty or under detail "summary".`,
+        values: [...KEV_REVISION_FIELDS],
+      },
+      {
+        key: 'removedOn',
+        label: 'Removed on',
+        description: `UTC commit date when a formerly listed entry left the KEV catalog, YYYY-MM-DD, tracked since ${KEV_HISTORY_START} from cisagov/kev-data (CC0-1.0). Present on removed entries (inKev false) across cisa_check_cve_status, cisa://kev/{cveId}, and the date-filtered removed array on cisa_search_kev when changedFrom or changedTo is set.`,
+      },
+      {
+        key: 'lastDueDate',
+        label: 'Last due date',
+        description: `The federal remediation due date a removed KEV entry last carried before leaving the catalog, YYYY-MM-DD, tracked since ${KEV_HISTORY_START} from cisagov/kev-data (CC0-1.0). Paired with removedOn on removed entries under both full and summary detail.`,
+      },
     ],
   },
   ssvc_values: {
     title: 'SSVC decision points published by CISA',
     summary:
-      'CISA publishes three SSVC decision points per enriched CVE as a CVE Authorized Data Publisher. Coverage is incomplete — not every CVE, including some in the KEV catalog, has a record — and a published value can predate a later KEV addition that contradicts it.',
+      'CISA publishes three SSVC decision points per enriched CVE as a CVE Authorized Data Publisher. Coverage is incomplete — not every published CVE, including some in the KEV catalog, has a record — and a published value can predate a later KEV addition that contradicts it.',
     entries: [
       {
         key: 'Exploitation',
@@ -194,17 +210,24 @@ export const REFERENCE_BLOCKS: Record<ReferenceTopic, ReferenceBlock> = {
           'When CISA published the decision points. Compare it against the KEV dateAdded: a timestamp earlier than the addition means the Exploitation value may not reflect current status.',
       },
       {
+        key: 'cveState',
+        label: 'CVE metadata state',
+        description:
+          'Verbatim cveMetadata.state from the fetched Vulnrichment record (such as PUBLISHED or REJECTED). Omitted when no record was fetched (404 not_found or fetch_failed) or when a sparse record carries no state. REJECTED records carry rejectedReason when published in containers.cna.rejectedReasons and receive rejection-specific guidance rather than an incomplete-coverage claim.',
+        values: ['PUBLISHED', 'REJECTED'],
+      },
+      {
         key: 'coverage',
         label: 'Coverage',
         description:
-          'A CVE with no CISA-authored enrichment container returns found false with guidance rather than an error. Records carrying CVSS and CWE but no SSVC metric return those values with a note that no decision points were published.',
+          'A published CVE with no CISA-authored enrichment container returns found false with incomplete-coverage guidance rather than an error. A REJECTED CVE without SSVC still returns found false, but carries cveState REJECTED, rejectedReason when present, and rejection-specific guidance instead of suggesting future enrichment. Records carrying CVSS and CWE but no SSVC metric return those values with a note that no decision points were published.',
       },
     ],
   },
   sectors: {
     title: 'Critical-infrastructure sectors',
     summary:
-      'The sixteen canonical sector names plus the Multiple sentinel, as the advisory corpus spells them. The upstream sector note is free-form prose rather than an enum, so this server matches canonical names longest-first and keeps the verbatim text alongside the normalized set. Coverage begins in 2017, and an advisory with no sector note at all cannot match a sector filter; a sector search reports how many of the advisories currently in the index carry none.',
+      'The sixteen canonical sector names plus the Multiple sentinel, as the advisory corpus spells them. The upstream sector note is free-form prose rather than an enum, so this server matches canonical names longest-first and keeps the verbatim text alongside the normalized set. Coverage is near-zero before 2017 (only rare revised advisories carry one), and an advisory with no sector note at all cannot match a sector filter; a sector search reports how many of the advisories currently in the index carry none.',
     entries: [
       {
         key: 'canonical',
@@ -217,7 +240,7 @@ export const REFERENCE_BLOCKS: Record<ReferenceTopic, ReferenceBlock> = {
         key: 'coverage',
         label: 'Coverage window',
         description:
-          'Zero coverage before 2017, partial 2017 through 2022, complete from 2023. A sector filter silently excludes every advisory published before 2017 regardless of which sectors it affects.',
+          'Near-zero coverage before 2017 (only rare revised advisories such as ICSA-12-349-01 and ICSA-15-335-03 carry a sector note), partial 2017 through 2022, complete from 2023. A sector filter excludes almost every pre-2017 advisory regardless of which sectors it affects.',
       },
       {
         key: 'sectorsRaw',
@@ -230,7 +253,7 @@ export const REFERENCE_BLOCKS: Record<ReferenceTopic, ReferenceBlock> = {
   advisory_id_formats: {
     title: 'ICS advisory ID formats',
     summary:
-      'Advisory IDs are uppercase in the document and lowercase in the filename. This server accepts either — case, surrounding whitespace, and a trailing .json are normalized — and returns every ID in the uppercase form.',
+      "Advisory IDs are uppercase in the document and lowercase in the filename. This server accepts either — case, surrounding whitespace, and a trailing .json are normalized — and returns every ID in the uppercase form. The YY-DDD date encoded in the ID supplies CISA's published release date (falling back to CSAF tracking.initial_release_date only if out of range), reported separately from initialReleaseDate.",
     entries: [
       {
         key: 'ICSA',
@@ -283,8 +306,7 @@ export const REFERENCE_BLOCKS: Record<ReferenceTopic, ReferenceBlock> = {
       {
         key: 'kev',
         label: 'KEV catalog snapshot',
-        description:
-          'An in-memory snapshot of the KEV JSON feed, refreshed with a conditional GET on its cron. kevFreshness reports the last attempted check and last successful verification, and marks a retained snapshot stale after a failed check. catalogVersion and count are null until a snapshot loads.',
+        description: `An in-memory snapshot of the KEV JSON feed, refreshed with a conditional GET on its cron. kevFreshness reports the last attempted check and last successful verification, and marks a retained snapshot stale after a failed check. kevHistory reports the coverage window (since ${KEV_HISTORY_START} from cisagov/kev-data, CC0-1.0) and refresh status for post-addition revisions and removals. catalogVersion and count are null until a snapshot loads.`,
       },
       {
         key: 'csafMirror',
@@ -302,7 +324,7 @@ export const REFERENCE_BLOCKS: Record<ReferenceTopic, ReferenceBlock> = {
         key: 'feeds',
         label: 'RSS feed windows',
         description:
-          'Each feed is a rolling window of exactly 30 items with no history and no conditional-GET mechanism, so each is fetched at most once per TTL window and the parsed window is held in memory.',
+          'Six CISA publication feeds, each a fixed rolling window with no history and no conditional-GET mechanism: advisories, alerts, ics, and ics_medical serve 30 items; cybersecurity_advisories and analysis_reports serve 10 items. Each feed is fetched at most once per TTL window and its parsed window is held in memory.',
       },
     ],
   },

@@ -11,13 +11,14 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { KevFreshnessSchema, renderKevFreshness } from '@/mcp-server/schemas/kev-freshness.js';
+import { KevHistorySchema, renderKevHistory } from '@/mcp-server/schemas/kev-history.js';
 import {
   BOD_2604_DEFINITIONS,
   BOD_2604_SUPERSEDES,
   BOD_2604_TABLE_1,
 } from '@/reference/bod-2604.js';
 import { REFERENCE_BLOCKS, REFERENCE_TOPICS } from '@/reference/tables.js';
-import { getCisaFeeds } from '@/services/cisa-feeds/cisa-feeds-service.js';
+import { FEED_IDS, FEED_METADATA, getCisaFeeds } from '@/services/cisa-feeds/cisa-feeds-service.js';
 import { getCsafMirror } from '@/services/csaf-mirror/csaf-mirror-service.js';
 import { STORE_UNAVAILABLE_REASONS } from '@/services/csaf-mirror/types.js';
 import { getKevCatalog } from '@/services/kev-catalog/kev-catalog-service.js';
@@ -114,6 +115,7 @@ export const listReferenceTool = tool('cisa_list_reference', {
         kev: z
           .object({
             kevFreshness: KevFreshnessSchema,
+            kevHistory: KevHistorySchema,
             catalogVersion: z
               .string()
               .nullable()
@@ -210,14 +212,27 @@ export const listReferenceTool = tool('cisa_list_reference', {
             windowItems: z
               .number()
               .int()
-              .describe('Items each feed serves — a fixed upstream ceiling, not a server choice.'),
+              .describe(
+                "Largest rolling window ceiling served by any feed (30 items); see available for each feed's fixed upstream ceiling.",
+              ),
+            available: z
+              .array(
+                z
+                  .object({
+                    feed: z.enum(FEED_IDS).describe('Feed identifier accepted by cisa_get_alerts.'),
+                    windowItems: z
+                      .number()
+                      .int()
+                      .describe('Fixed upstream rolling window ceiling for this feed.'),
+                  })
+                  .describe('One published CISA feed and its upstream rolling window ceiling.'),
+              )
+              .describe("All six published CISA feeds and each feed's rolling window ceiling."),
             cached: z
               .array(
                 z
                   .object({
-                    feed: z
-                      .enum(['advisories', 'alerts', 'ics'])
-                      .describe('Which feed this cached window belongs to.'),
+                    feed: z.enum(FEED_IDS).describe('Which feed this cached window belongs to.'),
                     oldest: z
                       .string()
                       .nullable()
@@ -266,7 +281,13 @@ export const listReferenceTool = tool('cisa_list_reference', {
           kev: getKevCatalog().state(),
           csafMirror: await getCsafMirror().state(),
           vulnrichment: getVulnrichment().state(),
-          feeds: getCisaFeeds().state(),
+          feeds: {
+            ...getCisaFeeds().state(),
+            available: FEED_IDS.map((feed) => ({
+              feed,
+              windowItems: FEED_METADATA[feed].windowItems,
+            })),
+          },
         },
       };
     }
@@ -340,6 +361,7 @@ export const listReferenceTool = tool('cisa_list_reference', {
         }; refresh cron \`${kev.refreshCron}\`.`,
       );
       lines.push(`  - ${renderKevFreshness(kev.kevFreshness)}`);
+      lines.push(`  - ${renderKevHistory(kev.kevHistory)}`);
       lines.push(
         `- **ICS advisory index** — ready: ${csafMirror.ready ? 'yes' : 'no'}, ${
           csafMirror.documentCount ?? 'no'
@@ -363,13 +385,16 @@ export const listReferenceTool = tool('cisa_list_reference', {
       lines.push(
         `- **Vulnrichment** — mode ${vulnrichment.mode}, cache TTL ${vulnrichment.cacheTtlSeconds}s.`,
       );
-      lines.push(`- **RSS feeds** — ${feeds.windowItems} items per feed window.`);
+      lines.push(`- **RSS feeds** — up to ${feeds.windowItems} items per feed window:`);
+      for (const entry of feeds.available) {
+        lines.push(`  - \`${entry.feed}\`: ${entry.windowItems} items`);
+      }
       if (feeds.cached.length === 0) {
         lines.push('  - No feed window is cached yet.');
       } else {
         for (const entry of feeds.cached) {
           lines.push(
-            `  - \`${entry.feed}\`: ${entry.oldest ?? 'unknown'} → ${entry.newest ?? 'unknown'} (fetched ${entry.fetchedAt})`,
+            `  - Cached \`${entry.feed}\`: ${entry.oldest ?? 'unknown'} → ${entry.newest ?? 'unknown'} (fetched ${entry.fetchedAt})`,
           );
         }
       }
