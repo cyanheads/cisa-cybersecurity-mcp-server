@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-12-28 · ⚠️ Breaking
+
+Tracks KEV revisions and removals, adds compact advisory summaries and KEV/index freshness, expands RSS feeds with guid lookup and Markdown conversion, surfaces rejected CVE states in SSVC, and improves ICS dates, CWEs, and input ergonomics.
+
 ## [0.6.3](changelog/0.6.x/0.6.3.md) — 2026-12-20
 
 ICS searches now find product families, and vendor and product filters match CISA labels across accents and punctuation variants.

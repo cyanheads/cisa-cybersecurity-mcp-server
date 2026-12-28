@@ -1,6 +1,6 @@
 # cisa-cybersecurity-mcp-server - Directory Structure
 
-Generated on: 2026-12-20 22:32:06
+Generated on: 2026-12-28 17:42:49
 
 ```text
 cisa-cybersecurity-mcp-server/
@@ -30,6 +30,7 @@ cisa-cybersecurity-mcp-server/
 │   ├── 0.4.x/
 │   ├── 0.5.x/
 │   ├── 0.6.x/
+│   ├── 0.7.x/
 │   └── template.md
 ├── docs/
 │   └── design.md
@@ -137,11 +138,11 @@ cisa-cybersecurity-mcp-server/
 │   ├── csaf-mirror-refresh.ts
 │   ├── csaf-mirror-verify.ts
 │   ├── devcheck.ts
+│   ├── generate-kev-history.ts
 │   ├── install-otel.ts
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -159,6 +160,7 @@ cisa-cybersecurity-mcp-server/
 │   │   ├── schemas/
 │   │   │   ├── advisory.ts
 │   │   │   ├── kev-freshness.ts
+│   │   │   ├── kev-history.ts
 │   │   │   ├── kev-record.ts
 │   │   │   ├── normalize-id-separators.ts
 │   │   │   ├── render-enrichment.ts
@@ -180,6 +182,7 @@ cisa-cybersecurity-mcp-server/
 │   ├── reference/
 │   │   ├── bod-2604.ts
 │   │   ├── cvss.ts
+│   │   ├── kev-history-data.ts
 │   │   ├── sectors.ts
 │   │   ├── tables.ts
 │   │   └── vulnerability-identifiers.ts
@@ -199,6 +202,7 @@ cisa-cybersecurity-mcp-server/
 │   │   │   └── types.ts
 │   │   ├── kev-catalog/
 │   │   │   ├── kev-catalog-service.ts
+│   │   │   ├── kev-history-service.ts
 │   │   │   ├── parse.ts
 │   │   │   └── types.ts
 │   │   ├── vulnrichment/
@@ -247,7 +251,9 @@ cisa-cybersecurity-mcp-server/
 │   │   │       ├── list-reference.tool.test.ts
 │   │   │       ├── search-ics-advisories.tool.test.ts
 │   │   │       └── search-kev.tool.test.ts
+│   │   ├── blank-inputs.test.ts
 │   │   ├── identifier-inputs.test.ts
+│   │   ├── input-aliases.test.ts
 │   │   ├── read-limits.test.ts
 │   │   ├── search-cursor.test.ts
 │   │   └── unopenable-index.test.ts
@@ -264,11 +270,14 @@ cisa-cybersecurity-mcp-server/
 │   │   │   └── tar.test.ts
 │   │   ├── kev-catalog/
 │   │   │   ├── kev-catalog-service.test.ts
+│   │   │   ├── kev-history-service.test.ts
 │   │   │   └── parse.test.ts
 │   │   ├── vulnrichment/
 │   │   │   ├── paths.test.ts
 │   │   │   └── vulnrichment-service.test.ts
+│   │   ├── label-search.test.ts
 │   │   ├── refresh-schedule.test.ts
+│   │   ├── search-text.test.ts
 │   │   └── upstream-http.test.ts
 │   ├── smoke/
 │   │   └── surface.test.ts
