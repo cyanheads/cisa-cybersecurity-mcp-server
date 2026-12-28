@@ -2,9 +2,9 @@
 
 **Server:** cisa-cybersecurity-mcp-server
 **Version:** 0.6.3
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` 2.5.0 (resolved)
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` 2.6.0 (resolved)
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -20,45 +20,48 @@ Four keyless CISA datasets, all read-only, served over seven tools, two dataset 
 | Primitive | Backed by |
 |:----------|:----------|
 | `cisa_list_reference` | Static reference tables in `src/reference/` plus live service state. No network call — it is the routing target of every recovery hint on this surface, so `openWorldHint` is `false`. |
-| `cisa_check_cve_status` | `kev-catalog`. Up to 200 CVE IDs, zero upstream requests. |
-| `cisa_search_kev` | `kev-catalog`. Filters AND together against the whole snapshot, never a page. |
-| `cisa_get_ssvc` | `vulnrichment` + `kev-catalog`. Computes the BOD 26-04 timeline from three published decision points plus the caller's `assetExposure`. |
-| `cisa_search_ics_advisories` | `csaf-mirror` + `kev-catalog`. FTS5 plus indexed filters over the local index; KEV membership joins the in-memory snapshot and is awaited only under `inKev` — otherwise best-effort, so a KEV outage never fails an advisory search. |
-| `cisa_get_advisory` | `csaf-mirror`. `outlineOnOverflow` at `ADVISORY_OUTLINE_BUDGET` (24,000 UTF-16 code units), `selectSections` on the re-call. `cves` selects entries. Case-sensitive `productIds` and `productQuery` (folded literal text including product families) intersect and scope product evidence when vulnerabilities are included. Nonempty selectors imply their target sections. Explicit lists must include them. |
-| `cisa_get_alerts` | `cisa-feeds`. Ten items by default, up to 30 per call. Extract CVE citations once from the title and complete stripped description before capping it. Full detail expands capped descriptions without an advisory ID. |
-| `cisa://kev/{cveId}` | `kev-catalog`. A full membership record with `kevFreshness`. Resource errors distinguish an absent entry from an unavailable catalog. |
-| `cisa://advisory/{advisoryId}` | `csaf-mirror`. Shares the tool's outline threshold. Both return `siblingIds` on hits with other indexed revisions and always keep the requested document. |
+| `cisa_check_cve_status` | `kev-catalog` + `kev-history`. Up to 200 CVE IDs, zero upstream requests; includes post-addition revisions and removed entries (`removedOn`, `lastDueDate`) since 2025-01-27. |
+| `cisa_search_kev` | `kev-catalog` + `kev-history`. Filters AND together against the whole snapshot, never a page; `changedFrom`/`changedTo` filter revised current entries and return date-filtered `removed[]` entries. |
+| `cisa_get_ssvc` | `vulnrichment` + `kev-catalog`. Computes the BOD 26-04 timeline from three published decision points plus the caller's `assetExposure`; surfaces `cveState` and `rejectedReason` on rejected CVEs. |
+| `cisa_search_ics_advisories` | `csaf-mirror` + `kev-catalog`. FTS5 (with singular/plural word expansion) plus indexed filters over the local index; returns `cwes`/`cweCount`, CISA release date `published` alongside CSAF `initialReleaseDate` and `revised`, and best-effort `kevCves` (awaited only under `inKev`, so a KEV outage never fails an advisory search). |
+| `cisa_get_advisory` | `csaf-mirror` + `kev-catalog`. `outlineOnOverflow` at `ADVISORY_OUTLINE_BUDGET` (24,000 UTF-16 code units), `selectSections` on the re-call, `vulnerabilityDetail: "summary"` for compact per-CVE triage (bypasses outline, applies product scoping first). Returns `indexCheckpoint`/`indexLastSyncedAt` on every hit and miss via single-transaction `getAdvisorySnapshot`, plus best-effort `advisory.kevCves`. `cves`, `productIds`, and `productQuery` select and scope product evidence. Nonempty selectors imply their target sections; explicit lists must include them. |
+| `cisa_get_alerts` | `cisa-feeds`. Six fixed rolling feeds (30 items for `advisories`, `alerts`, `ics`, `ics_medical`; 10 for `cybersecurity_advisories`, `analysis_reports`). Ten items by default, up to 30 per call, or single-item `guid` lookup in forced `detail: "full"`. Extracts CVE citations once from title and complete stripped description; full detail converts upstream HTML to Markdown for items without an `advisoryId`. |
+| `cisa://kev/{cveId}` | `kev-catalog` + `kev-history`. A full membership record (or removed entry with `removedOn`, `lastDueDate`, and prior revisions) with `kevFreshness` and `kevHistory`. Resource errors distinguish a never-listed CVE from an unavailable catalog. |
+| `cisa://advisory/{advisoryId}` | `csaf-mirror` + `kev-catalog`. Shares the tool's outline threshold, `siblingIds`, single-transaction `indexCheckpoint`/`indexLastSyncedAt`, and best-effort `advisory.kevCves` (`kevFreshness`/`kevNotice`). Uses `cacheHint: { ttlMs: 0, cacheScope: 'private' }`. |
 | `cisa-cybersecurity-guide` skill resource | Root `skills/cisa-cybersecurity-guide/SKILL.md`, exposed through `createApp({ skills: 'skills' })`. Vulnerability triage, advisory applicability, and evidence coverage workflows. |
 
 No prompts: every workflow here is a direct lookup or a filtered search the tool schema already describes.
 
-**Services** — all four are init/accessor, constructed in `createApp({ setup })` and reached at request time through `getKevCatalog()` / `getVulnrichment()` / `getCsafMirror()` / `getCisaFeeds()`.
+**Services** — five init/accessor services, constructed in `createApp({ setup })` and reached at request time through `getKevCatalog()` / `getKevHistory()` / `getVulnrichment()` / `getCsafMirror()` / `getCisaFeeds()`.
 
 | Service | Tier | Refresh |
 |:--------|:-----|:--------|
 | `kev-catalog` | In-memory process-level snapshot with derived indexes | `If-Modified-Since` poll on `CISA_KEV_REFRESH_CRON`, on every transport. `If-None-Match` is deliberately unused — the origin serves an ETag and ignores it. |
-| `csaf-mirror` | `MirrorService` over embedded SQLite + FTS5 | One archive seeds it; refresh diffs `changes.csv` and fetches only the documents whose revision date moved. `maintain()` runs once at boot and on `CISA_CSAF_REFRESH_CRON` (`src/services/refresh-schedule.ts`), on every transport: seed or re-ingest (older `INGEST_CONTENT_VERSION`) under auto-init, else refresh. Every sync takes a cross-process lease (`sync-lease.ts`). |
-| `vulnrichment` | Per-CVE fetch with a `ctx.state` TTL cache | On demand. A 404 caches as a negative at one sixth of the TTL. |
-| `cisa-feeds` | Timer cache | Unconditional — the feeds serve no `etag` and no `last-modified`, so nothing can make a request conditional. |
+| `kev-history` | Bundled `cisagov/kev-data` baseline (`src/reference/kev-history-data.ts`) + atomic `kev-history-cache.json` beside `csafMirrorPath` | Non-blocking incremental GitHub API + `raw.githubusercontent.com` poll (up to 25 commits/pass) at boot and alongside KEV refresh on `CISA_KEV_REFRESH_CRON` (with 403/429 backoff). Reads are synchronous and never block on I/O. |
+| `csaf-mirror` | `MirrorService` over embedded SQLite + FTS5 (`advisoryStoreSpec` `version: 6`) | One archive seeds it; refresh diffs `changes.csv` and fetches only the documents whose revision date moved. `maintain()` runs once at boot and on `CISA_CSAF_REFRESH_CRON` (`src/services/refresh-schedule.ts`), on every transport: seed or re-ingest (older `INGEST_CONTENT_VERSION`) under auto-init, else refresh. Every sync takes a cross-process lease (`sync-lease.ts`). |
+| `vulnrichment` | Per-CVE fetch with a `ctx.state` TTL cache (`ssvc/v2/<CVE-ID>`) | On demand. A 404 caches as a negative at one sixth of the TTL. |
+| `cisa-feeds` | Timer cache across six feeds (30-item and 10-item windows) | Unconditional — the feeds serve no `etag` and no `last-modified`, so nothing can make a request conditional. Rejects truncated bodies lacking a closing `</rss>`. |
 
 **Invariants worth keeping**
 
 - Five read tools advertise a 1,000 hard ceiling and share workload caps in `src/mcp-server/read-limits.ts`: CVE status 200, SSVC 50, KEV search 100, ICS search 50, alerts 30. `CISA_CLAMP_OVERSIZED_INPUTS=true` bounds requests with explicit batch `unprocessedIds` or page continuation; false throws non-retryable `read_limit_exceeded`. Clamping logs and increments `mcp.cisa.input.normalized`; counts cover processed CVEs only.
-- KEV and ICS continuations bind the offset to the issuing tool, filters and sort. The current request chooses page size and KEV detail. Keep previously issued offsets and scoped cursors readable. Only the empty string and omission restart paging. Alert continuation binds feed and GUID within the available current or cached window. An unavailable anchor gives empty items and restart guidance, never an inferred eviction or historical completeness claim.
-- SSVC results expose `outcome`; `fetch_failed` counts toward `failedCount`, never `notFoundCount`. Partial failures cannot support a notice claiming no SSVC exists; all processed lookups failing remains retryable `enrichment_source_unavailable`.
-- Both advisory outline arms retain the complete `advisory` header, including URLs and attribution. Remediations, flags, and threats retain `groupIds`; grouped `productIds` union direct IDs with group members in document order, while direct-only arrays keep their order and duplicates. Unresolved references remain unresolved. Ingest content version 4 backfills vulnerability references, FIRST CVSS v4 vectors, and vendor advisory search data on unchanged documents. Ingest content version 5 backfills document-wide notes and recognizes the additional FIRST calculator paths. Fields introduced by re-ingest stay optional on older rows.
+- All seven `readOnlyHint: true` tools rely on framework `blankAsUnset` (`""` on optional/defaulted inputs reads as unset without altering advertised `tools/list` `inputSchema`; required fields, whitespace-only values, nonblank malformed values, and blank list members still fail). Five tools declare `inputAliases` (`cisa_search_kev`, `cisa_search_ics_advisories`, `cisa_check_cve_status`, `cisa_get_ssvc`, `cisa_get_advisory`), paired with framework `caseStyleAliases` and `string_as_array` single-string CVE wrapping; alias collisions (including alias + blank canonical) and intentional non-goals remain rejected as `invalid_arguments`.
+- KEV and ICS continuations bind the offset to the issuing tool, filters and sort. The current request chooses page size and KEV detail. Keep previously issued offsets and scoped cursors readable. Only the empty string and omission restart paging. Alert continuation binds feed and GUID within the available current or cached window; `guid` lookup forces `detail: "full"`, ignores `limit`, and rejects `cursor` or `since` with `conflicting_filters`. An unavailable anchor gives empty items and restart guidance, never an inferred eviction or historical completeness claim.
+- SSVC results expose `outcome`, plus `cveState` (`PUBLISHED`/`REJECTED`) and `rejectedReason` (English preferred, distinct paragraphs joined with `\n\n`) on rejected CVE records. `fetch_failed` counts toward `failedCount`, never `notFoundCount`. Rejected CVEs without SSVC carry rejection-specific guidance; batch notices separate rejected CVEs from unenriched ones and never claim no SSVC exists when any lookup failed. All processed lookups failing remains retryable `enrichment_source_unavailable`. Cache keys use prefix `ssvc/v2/`.
+- Both advisory outline arms retain the complete `advisory` header, including URLs, attribution, and best-effort `kevCves` (non-blocking `currentView()`). Every advisory hit and miss reads `indexCheckpoint` and `indexLastSyncedAt` alongside `siblingIds` in one transaction (`getAdvisorySnapshot`). `vulnerabilityDetail: "summary"` returns `AdvisoryVulnerabilitySummarySchema` entries (scoping product evidence before summarizing, bypassing outline overflow, rejecting explicit `sections` lacking `vulnerabilities` with `vulnerability_detail_needs_vulnerabilities_section`). Remediations, flags, and threats retain `groupIds`; grouped `productIds` union direct IDs with group members in document order, while direct-only arrays keep their order and duplicates. Unresolved references remain unresolved. Ingest content version 4 backfills vulnerability references, FIRST CVSS v4 vectors, and vendor advisory search data on unchanged documents; version 5 backfills document-wide notes and recognizes the additional FIRST calculator paths. Fields introduced by re-ingest stay optional on older rows.
 - Boot never depends on the advisory corpus. KEV, SSVC, and alert tools serve from the first request; the index seeds in the background and reports `mirror_not_ready` until it lands.
 - An HTML body on a JSON or XML route is `ServiceUnavailable`, never `SerializationError` — cisa.gov serves a Drupal error page transiently, and a parse-error classification makes a recoverable outage look like a data-shape defect.
 - A not-yet-seeded index throws rather than returning an empty result: an empty page asserts that nothing matches.
-- KEV snapshots are validated whole before replacement: reject unusable membership rows, duplicate normalized CVEs, and inconsistent envelopes/counts. Failed refreshes retain the last valid membership and Last-Modified; the snapshot's `kevFreshness` records attempts and successful verification. A cold failure is retryable `catalog_unavailable`. Sparse optional fields remain supported.
-- Feed reads report `fetchedAt` and `stale` on both surfaces. Refresh failure retains the cached window with safe retry guidance; stale emptiness never establishes current absence. All attempts/backoff share a 45-second deadline; caller cancellation never becomes fallback success.
-- All nine date input filters share `CalendarDateInputSchema` (`z.iso.date()`); preserve output date patterns and handler range-order errors.
+- KEV snapshots are validated whole before replacement: reject unusable membership rows, duplicate normalized CVEs, and inconsistent envelopes/counts. Failed refreshes retain the last valid membership and Last-Modified; the snapshot's `kevFreshness` records attempts and successful verification. A cold failure is retryable `catalog_unavailable`. Sparse optional fields remain supported. KEV post-addition revisions (`dueDate`, `requiredAction`, `knownRansomwareCampaignUse`, `forensicTriage`, `catalogMembership`) and removals since `2025-01-27` come from `cisagov/kev-data` (CC0-1.0), diffed on raw non-empty trimmed strings (never `toKevRecord()` defaults) and regenerated deterministically via `bun run kev-history:generate`.
+- Zero-hit vendor/product label suggestions (`src/services/label-search.ts`) cap at `MAX_LABEL_SUGGESTIONS = 10` with singular/plural overflow wording and thousands-grouped ICS counts. KEV `nameContains` matches tokens of `<= 3` characters only at word or CamelCase suffix boundaries (`matchesTokens`). Shared singular/plural morphology (`wordNumberVariants` in `src/services/search-text.ts`) expands `>= 3`-letter ASCII words on both ICS `q` (canonical FTS5 `OR` groups) and KEV `nameContains` (whole-word paired matching), leaving 3-letter words ending in `-s` and `UNPAIRED_NUMBER_WORDS` single-form.
+- Feed reads report `detail`, `fetchedAt`, and `stale` on both surfaces, across six feeds (30-item or 10-item rolling windows). Under `detail: "full"`, non-advisory items convert upstream HTML to Markdown in linear time (resolving `#fragment` anchors against `item.link` and unwrapping legacy MAR 1×1 layout tables). Truncated RSS bodies lacking closing `</rss>` fail as retryable `feed_unavailable`. Refresh failure retains the cached window with safe retry guidance; stale emptiness never establishes current absence. All attempts/backoff share a 45-second deadline; caller cancellation never becomes fallback success.
+- All eleven date input filters share `CalendarDateInputSchema` (`z.iso.date()`); preserve output date patterns and handler range-order errors.
 - An index store that cannot be opened is `mirror_unavailable` (`ConfigurationError`, non-retryable), never the raw filesystem error: caller-facing text never carries the index path, and resource listing and completion degrade to empty so `resources/list` keeps serving the KEV entries.
 - Transient `SQLITE_BUSY`/`SQLITE_LOCKED` open failures, including extended variants on the cause chain, are `mirror_busy` (`ServiceUnavailable`, retryable). They recover without a restart; listing/completion still degrade to empty and `sources` reports `busy` without the path.
 - Partial seeds and refreshes retain applied rows, their ingested high-water `checkpoint` and the prior successful-completion markers. A mixed first seed can serve its usable rows. Zero hits disclose missing coverage. Retry an incomplete archive with `init` and an incomplete manifest with `refresh`.
-- Closing cancels pending boot preflight, active sync, and first-seed retries before closing the store. An automatic first seed skipped under contention rechecks with an unref'd delay capped at five seconds until ready or closed; a seed that fails waits for the next scheduled pass instead. Cron `off` does not disable the recheck, while auto-init false does.
+- Closing cancels pending boot preflight, active sync, first-seed retries, and KEV history polls before closing the store. An automatic first seed skipped under contention rechecks with an unref'd delay capped at five seconds until ready or closed; a seed that fails waits for the next scheduled pass instead. Cron `off` does not disable the recheck, while auto-init false does.
 - Two processes never sync one index at once. Seed and refresh go through `CsafMirrorService.sync()`, whose `mirror_meta` lease (`sync-lease.ts`) covers preflight and coordinates with older server and CLI versions; the framework lease additionally fences page and state commits. Never call `mirrorInstance.runSync()` directly outside tests.
-- When a projection changes, backfill unchanged advisories too. Migrations 4 and 5 derive narrative text, product families and folded label columns from the stored normalized document. If the required data exists only upstream, raise `INGEST_CONTENT_VERSION` in `src/services/csaf-mirror/ingest.ts` to request an archive re-ingest. Incremental refresh visits only revised documents. A new auxiliary table needs a migration and a raised store-spec `version`.
+- When a projection changes, backfill unchanged advisories too. Migrations 4, 5, and 6 derive narrative text, product families/folded label columns, and CISA release `published` / CSAF `initialReleaseDate` dates from the stored normalized document (Migration 6 runs offline without rebuilding FTS or bumping `INGEST_CONTENT_VERSION`, which stays `5`). `published` (derived via `advisoryIdDate()`) can exceed `revised` on some upstream documents such as `ICSA-25-182-02`. `cisa_search_ics_advisories` returns up to 20 numeric-sorted `cwes` (pinning an active `cwe` filter into slot 20) plus `cweCount` whenever `ingestContentVersion >= 1` (`CWE_INGEST_CONTENT_VERSION`), omitting them with an unconditional notice on pre-CWE indexes. Pre-2017 sector coverage is near-zero with rare revised exceptions (`ICSA-12-349-01`, `ICSA-15-335-03`). If required data exists only upstream, raise `INGEST_CONTENT_VERSION` in `src/services/csaf-mirror/ingest.ts` to request an archive re-ingest. Incremental refresh visits only revised documents. A new auxiliary table needs a migration and a raised store-spec `version`.
 - Report the computed BOD 26-04 timeline and CISA's assigned KEV due date separately. Assess agreement only when the KEV entry cites BOD 26-04, exposure is stated, and both values can be compared.
 - Preserve definitions from branches, `full_product_names`, and relationships; never synthesize dangling IDs. Relationship references are flat fields and `identificationHelper` is lossless JSON text. Product selection retains whole-document totals and marks `selected` independently of legacy `truncated`.
 - Escape upstream text and caller filters only when rendering Markdown. Keep stored and structured values verbatim, including notices. Verify literal text and usable web destinations through a Markdown parser.
@@ -274,7 +277,7 @@ Handlers receive a unified `ctx` object. Key properties:
 | Property | Description |
 |:---------|:------------|
 | `ctx.log` | Request-scoped logger — `.debug()`, `.info()`, `.notice()`, `.warning()`, `.error()`. Auto-correlates requestId, traceId, tenantId. Dual-sink: Pino **and** `notifications/message` to the client, so treat it as client-visible. |
-| `ctx.state` | Tenant-scoped KV — `.get(key)`, `.set(key, value, { ttl? })`, `.delete(key)`, `.getMany(keys)`, `.list(prefix, { cursor, limit })`. Used here for the `ssvc/<CVE-ID>` enrichment cache, best-effort in both directions: a miss or a storage failure falls through to a fetch, so correctness never depends on it. |
+| `ctx.state` | Tenant-scoped KV — `.get(key)`, `.set(key, value, { ttl? })`, `.delete(key)`, `.getMany(keys)`, `.list(prefix, { cursor, limit })`. Used here for the `ssvc/v2/<CVE-ID>` enrichment cache, best-effort in both directions: a miss or a storage failure falls through to a fetch, so correctness never depends on it. |
 | `ctx.enrich` | Success-path agent context (empty-result notices, query echo, pagination totals) — `ctx.enrich(...)` or `.notice()` / `.total()` / `.echo()` / `.truncated()`. Reaches `structuredContent` and `content[]`; lands only when the definition declares an `enrichment` block (no-op otherwise). Note the written field names: `.total()` writes `totalCount`, `.truncated()` writes `truncated` / `shown` / `cap` as three flat fields, `.echo()` writes `effectiveQuery`. |
 | `ctx.signal` | `AbortSignal` for cancellation. Forwarded to every upstream fetch. |
 | `ctx.requestId` | Request ID — the one every log record of the call carries and its error envelope returns as `data.requestId`. |
@@ -337,21 +340,36 @@ src/
     server-config.ts                    # The eight CISA_* vars (Zod schema, lazy-parsed) and the per-user index default
   reference/
     bod-2604.ts                         # Table 1, its definitions, and the timeline resolver
-    cvss.ts                             # Severity bands and the CVSS v2 band derivation
+    cvss.ts                             # Severity bands and the CVSS v2/v3 band derivations
+    kev-history-data.ts                 # Bundled cisagov/kev-data revision/removal baseline (bun run kev-history:generate)
     sectors.ts                          # The 16 canonical sectors and the longest-match extractor
     tables.ts                           # The cisa_list_reference topic blocks
+    vulnerability-identifiers.ts        # Shared CVE/CWE patterns and identifier tokenizer
   services/
-    kev-catalog/                        # kev-catalog-service.ts, parse.ts, types.ts
+    kev-catalog/                        # kev-catalog-service.ts, kev-history-service.ts, parse.ts, types.ts
     vulnrichment/                       # vulnrichment-service.ts, paths.ts, types.ts
-    csaf-mirror/                        # csaf-mirror-service.ts, ingest.ts, normalize.ts, schema.ts, sync-lease.ts, tar.ts, types.ts
-    refresh-schedule.ts                 # Boot pass over the index and the two refresh cron jobs, every transport
+    csaf-mirror/                        # csaf-mirror-service.ts, ingest.ts, normalize.ts, schema.ts, search-identifiers.ts, sync-lease.ts, tar.ts, types.ts
+    cisa-feeds/                         # cisa-feeds-service.ts, normalize.ts, types.ts
+    label-search.ts                     # Unicode label folding, ranked zero-hit label suggestions (cap 10), overflow notices
+    refresh-schedule.ts                 # Boot pass over the index and the KEV/history/CSAF refresh cron jobs, every transport
+    search-text.ts                      # Search-text length cap (512) and shared singular/plural word pairing
     upstream-http.ts                    # The single fetch boundary every service reaches the network through
   mcp-server/
+    decode-cursor-json.ts               # Safe base64url JSON cursor decoder
+    read-limits.ts                      # Shared 1,000 ceiling, per-tool workload caps, clamping counter
+    search-cursor.ts                    # Scoped offset pagination cursors for KEV and ICS search
     schemas/
-      kev-record.ts                     # KEV output schema + renderer, shared by tool and resource
-      advisory.ts                       # Advisory output shape, section list, renderers
-    tools/definitions/
-      [tool-name].tool.ts               # Seven tools, registered via index.ts
+      advisory.ts                       # Advisory output/summary shapes, section list, renderers
+      kev-freshness.ts                  # Shared kevFreshness schema + renderer
+      kev-history.ts                    # Shared kevHistory schema + renderer
+      kev-record.ts                     # KEV output/revision/removal schemas + renderers, date/ID input schemas
+      normalize-id-separators.ts        # Space/underscore separator normalizer for ID inputs
+      render-enrichment.ts              # Shared enrichment trailer renderers
+      render-url.ts                     # Safe Markdown link renderer
+    tools/
+      advisory-selection.ts             # Read-time product selection and product-scoped vulnerability evidence
+      definitions/
+        [tool-name].tool.ts             # Seven tools, registered via index.ts
     resources/definitions/
       [resource-name].resource.ts       # Two resources, registered via index.ts
 ```
@@ -446,13 +464,14 @@ The `mirror:*` commands select `tsconfig.mirror.json`: current source modules in
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` author, env-var parity, root-anchored bundle exclusions, plugin manifests, and published skills (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
 | `bun run format:unsafe` | Also apply Biome's unsafe autofixes — review the diff; they can change behavior |
 | `bun run test` | Run tests (Vitest — use `bun run test`, not `bun test`) |
 | `bun run test:coverage` | Run tests with Istanbul coverage |
+| `bun run kev-history:generate` | Regenerate `src/reference/kev-history-data.ts` deterministically from `cisagov/kev-data` (`develop`) |
 | `bun run mirror:init` | Full out-of-band build of the ICS advisory index; idempotent |
 | `bun run mirror:refresh` | Incremental advisory refresh, driven by the `changes.csv` diff |
 | `bun run mirror:verify` | Index health — readiness, status, checkpoint, count, content version (stale is a warning), SQLite integrity. Non-zero exit on failure |
@@ -533,7 +552,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 ## Checklist
 
 - [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; `.transform()` is allowed in input schemas, where JSON Schema lists the input type)
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). Regex/length constraints: declare them plainly on a `readOnlyHint: true` tool, where the framework reads a refused `''` as unset; on a tool that writes, wrap the field in the `blankAsUnset` helper from `add-tool`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
 - [ ] Handlers throw on failure — error factories or plain `Error`, no try/catch
