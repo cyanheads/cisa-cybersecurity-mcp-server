@@ -38,8 +38,14 @@ const BOTH_ARMS = ['publicly_exposed', 'not_publicly_exposed'] as const;
 export const getSsvcTool = tool('cisa_get_ssvc', {
   title: 'cisa_get_ssvc',
   description:
-    "Fetch the SSVC decision points CISA publishes per CVE as a CVE Authorized Data Publisher — Exploitation, Automatable, and Technical Impact — along with the CVSS score and CWE CISA contributes where present, and compute the BOD 26-04 remediation timeline those values imply for the asset exposure you supply. The computed timeline applies CISA's published decision table to CISA's published decision points and your stated exposure; it is not a compliance determination and it is not CISA's own due-date assignment, which is reported separately when the CVE is in KEV and can differ. Not every CVE is enriched — a miss returns found false with guidance rather than an error. Call cisa_list_reference with topic ssvc_values for the decision-point vocabulary.",
+    "Fetch the SSVC decision points CISA publishes per CVE as a CVE Authorized Data Publisher — Exploitation, Automatable, and Technical Impact — along with the CVSS score and CWE CISA contributes where present, and compute the BOD 26-04 remediation timeline those values imply for the asset exposure you supply. The computed timeline applies CISA's published decision table to CISA's published decision points and your stated exposure; it is not a compliance determination and it is not CISA's own due-date assignment, which is reported separately when the CVE is in KEV and can differ. Not every CVE is enriched — a miss or rejected CVE returns found false with guidance (and cveState/rejectedReason when present) rather than an error. Call cisa_list_reference with topic ssvc_values for the decision-point vocabulary.",
   annotations: { readOnlyHint: true, idempotentHint: true },
+
+  inputAliases: {
+    cves: 'cveIds',
+    cve: 'cveIds',
+    cveId: 'cveIds',
+  },
 
   input: z.object({
     cveIds: z
@@ -82,6 +88,18 @@ export const getSsvcTool = tool('cisa_get_ssvc', {
             outcome: z
               .enum(SSVC_OUTCOMES)
               .describe('The lookup outcome, distinguishing confirmed absence from fetch failure.'),
+            cveState: z
+              .string()
+              .optional()
+              .describe(
+                'CVE metadata state from the fetched Vulnrichment record as published, e.g. PUBLISHED or REJECTED. Omitted when no record was fetched or the record carries no state.',
+              ),
+            rejectedReason: z
+              .string()
+              .optional()
+              .describe(
+                'Plain-text rejection reason from containers.cna.rejectedReasons when cveState is REJECTED. Prefers English entries; distinct non-empty values are joined with blank lines.',
+              ),
             exploitation: z
               .string()
               .optional()
@@ -208,7 +226,7 @@ export const getSsvcTool = tool('cisa_get_ssvc', {
               .string()
               .optional()
               .describe(
-                'Guidance for a miss, a failed lookup, unsupported decision points, or a KEV entry that does not cite BOD 26-04 when a comparison would otherwise apply.',
+                'Guidance for a miss, a rejected CVE without SSVC, a failed lookup, unsupported decision points, or a KEV entry that does not cite BOD 26-04 when a comparison would otherwise apply.',
               ),
           })
           .describe('One SSVC lookup result.'),
@@ -236,7 +254,9 @@ export const getSsvcTool = tool('cisa_get_ssvc', {
     notice: z
       .string()
       .optional()
-      .describe('Guidance when nothing was enriched, or when a decision timestamp predates KEV.'),
+      .describe(
+        'Guidance for unprocessed IDs, failed lookups, unenriched CVEs when none carry SSVC, or a decision timestamp that predates KEV.',
+      ),
   },
 
   enrichmentTrailer: {
@@ -369,6 +389,8 @@ export const getSsvcTool = tool('cisa_get_ssvc', {
         cveId: record.cveId,
         found,
         outcome: record.outcome,
+        ...(record.cveState ? { cveState: record.cveState } : {}),
+        ...(record.rejectedReason ? { rejectedReason: record.rejectedReason } : {}),
         ...(record.exploitation ? { exploitation: record.exploitation } : {}),
         ...(record.automatable ? { automatable: record.automatable } : {}),
         ...(record.technicalImpact ? { technicalImpact: record.technicalImpact } : {}),
@@ -388,6 +410,12 @@ export const getSsvcTool = tool('cisa_get_ssvc', {
 
     const foundCount = results.filter((result) => result.found).length;
     const failedCount = results.filter((result) => result.outcome === 'fetch_failed').length;
+    const notFoundCount = results.length - foundCount - failedCount;
+    const rejectedCount = results.filter(
+      (result) =>
+        !result.found && result.outcome !== 'fetch_failed' && result.cveState === 'REJECTED',
+    ).length;
+    const unenrichedCount = notFoundCount - rejectedCount;
     ctx.log.info('Resolved SSVC decision points', { requested: cveIds.length, found: foundCount });
 
     ctx.enrich({
@@ -399,10 +427,16 @@ export const getSsvcTool = tool('cisa_get_ssvc', {
       notices.push(
         `${failedCount} lookup(s) failed; SSVC availability for those CVEs is unknown. Retry those IDs in a follow-up call.`,
       );
-    if (foundCount === 0 && failedCount === 0) {
-      notices.push(
-        'None of the processed CVEs carry published SSVC decision points. Coverage is incomplete — not every CVE, including some in the KEV catalog, has a Vulnrichment record. Call cisa_check_cve_status for KEV status, which carries its own remediation deadline independent of SSVC.',
-      );
+    if (foundCount === 0 && failedCount === 0 && unenrichedCount > 0) {
+      if (rejectedCount > 0) {
+        notices.push(
+          `None of the processed CVEs carry published SSVC decision points: ${rejectedCount} ${rejectedCount === 1 ? 'is' : 'are'} REJECTED and ${unenrichedCount} ${unenrichedCount === 1 ? 'has' : 'have'} no published SSVC enrichment. Coverage is incomplete — not every published CVE, including some in the KEV catalog, has a Vulnrichment record. Call cisa_check_cve_status for KEV status, which carries its own remediation deadline independent of SSVC.`,
+        );
+      } else {
+        notices.push(
+          'None of the processed CVEs carry published SSVC decision points. Coverage is incomplete — not every CVE, including some in the KEV catalog, has a Vulnrichment record. Call cisa_check_cve_status for KEV status, which carries its own remediation deadline independent of SSVC.',
+        );
+      }
     }
     if (lagging > 0) {
       notices.push(
@@ -414,7 +448,7 @@ export const getSsvcTool = tool('cisa_get_ssvc', {
     return {
       results,
       foundCount,
-      notFoundCount: results.length - foundCount - failedCount,
+      notFoundCount,
       failedCount,
       ...(unprocessedIds.length > 0 ? { unprocessedIds } : {}),
     };
@@ -429,9 +463,13 @@ export const getSsvcTool = tool('cisa_get_ssvc', {
     for (const entry of result.results) {
       lines.push(`### ${entry.cveId}`);
       lines.push(`**Outcome:** ${entry.outcome}`);
+      if (entry.cveState) lines.push(`**CVE state:** ${escapeMarkdownInline(entry.cveState)}`);
       lines.push(
         `**SSVC decision points found:** ${entry.found ? 'yes' : 'no'} · **In KEV:** ${entry.inKev ? 'yes' : 'no'}`,
       );
+      if (entry.rejectedReason) {
+        lines.push(`**Rejection reason:** ${escapeMarkdownInline(entry.rejectedReason)}`);
+      }
       if (entry.exploitation || entry.automatable || entry.technicalImpact) {
         lines.push(
           `**Decision points:** Exploitation ${escapeMarkdownInline(entry.exploitation ?? 'not published')} · Automatable ${escapeMarkdownInline(

@@ -32,6 +32,9 @@ import {
   HISTORICAL_SSVC_RECORD,
   NO_CISA_CONTAINER_RECORD,
   NO_SSVC_METRIC_RECORD,
+  REJECTED_CVE_2024_3514_RECORD,
+  REJECTED_CVE_2024_7999_RECORD,
+  REJECTED_CVE_2026_7891_RECORD,
 } from '../../../fixtures/vulnrichment-records.js';
 import { contentText, firstText } from '../../../helpers/format-text.js';
 import { markdownHtml } from '../../../helpers/markdown-html.js';
@@ -701,7 +704,10 @@ describe('cisa_get_ssvc', () => {
     await loadCatalog();
     const cveId = 'CVE-2026-70000';
     const http = createFetchMock([
-      { match: cveToVulnrichmentUrl(cveId) as string, respond: Response.json(buildSsvcRecord()) },
+      {
+        match: cveToVulnrichmentUrl(cveId) as string,
+        respond: Response.json(buildSsvcRecord({ cveState: 'PUBLISHED' })),
+      },
     ]);
     http.install();
     try {
@@ -710,12 +716,282 @@ describe('cisa_get_ssvc', () => {
       const result = await getSsvcTool.handler(input, ctx);
       const text = firstText(getSsvcTool.format?.(result));
       const entry = result.results[0];
+      expect(entry?.cveState).toBe('PUBLISHED');
+      expect(entry).not.toHaveProperty('rejectedReason');
       expect(text).toContain(entry?.cveId as string);
+      expect(text).toContain('**CVE state:** PUBLISHED');
+      expect(text).not.toContain('**Rejection reason:**');
       expect(text).toContain(entry?.exploitation as string);
       expect(text).toContain(entry?.ssvcVersion as string);
       expect(text).toContain(String(entry?.cvss?.baseScore));
       expect(text).toContain(entry?.bod2604?.basis as string);
       expect(text).toContain(entry?.bod2604?.caveat as string);
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('surfaces cveState, literal escaped rejectedReason, and omits incomplete-coverage notice for all-rejected batches', async () => {
+    await loadCatalog();
+    const ids = ['CVE-2026-7891', 'CVE-2024-3514', 'CVE-2024-7999'];
+    const http = createFetchMock([
+      {
+        match: cveToVulnrichmentUrl('CVE-2026-7891') as string,
+        respond: Response.json(REJECTED_CVE_2026_7891_RECORD),
+      },
+      {
+        match: cveToVulnrichmentUrl('CVE-2024-3514') as string,
+        respond: Response.json(REJECTED_CVE_2024_3514_RECORD),
+      },
+      {
+        match: cveToVulnrichmentUrl('CVE-2024-7999') as string,
+        respond: Response.json(REJECTED_CVE_2024_7999_RECORD),
+      },
+    ]);
+    http.install();
+    try {
+      const result = await runToolContract(getSsvcTool, { cveIds: ids });
+      expect(result.structuredContent).toMatchObject({
+        foundCount: 0,
+        notFoundCount: 3,
+        failedCount: 0,
+        results: [
+          {
+            cveId: 'CVE-2026-7891',
+            found: false,
+            outcome: 'no_cisa_container',
+            cveState: 'REJECTED',
+            rejectedReason:
+              'This CVE has been retracted. Re-investigation confirmed the reported behavior is expected platform configuration and does not expose the protected attribute.',
+            guidance: expect.stringContaining('REJECTED'),
+          },
+          {
+            cveId: 'CVE-2024-3514',
+            found: false,
+            outcome: 'no_cisa_container',
+            cveState: 'REJECTED',
+            rejectedReason: '**DUPLICATE** Please use CVE-2024-1846 instead.',
+            guidance: expect.stringContaining('REJECTED'),
+          },
+          {
+            cveId: 'CVE-2024-7999',
+            found: false,
+            outcome: 'no_cisa_container',
+            cveState: 'REJECTED',
+            rejectedReason: expect.stringContaining('** REJECT ** DO NOT USE THIS CVE ID NUMBER.'),
+            guidance: expect.stringContaining('REJECTED'),
+          },
+        ],
+      });
+      /* Combo 1: all non-SSVC CVEs are REJECTED (failedCount === 0) — no incomplete-coverage notice. */
+      expect(result.structuredContent).not.toHaveProperty('notice');
+      const text = contentText(result);
+      expect(text).not.toContain('Coverage is incomplete');
+      expect(text).not.toContain('no CISA-authored enrichment container');
+      expect(text).toContain('**CVE state:** REJECTED');
+      expect(text).toContain('**Rejection reason:**');
+
+      /* CommonMark round-trip: literal **DUPLICATE** and ** REJECT ** survive without emphasis or HTML injection. */
+      const html = markdownHtml(text);
+      expect(html).toContain('**DUPLICATE** Please use CVE-2024-1846 instead.');
+      expect(html).not.toContain('<strong>DUPLICATE</strong>');
+      expect(html).toContain('** REJECT ** DO NOT USE THIS CVE ID NUMBER.');
+      expect(html).not.toContain('<strong> REJECT </strong>');
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('escapes multi-paragraph and block-syntax rejectedReason values cleanly through CommonMark', async () => {
+    await loadCatalog();
+    const cveId = 'CVE-2026-7899';
+    const http = createFetchMock([
+      {
+        match: cveToVulnrichmentUrl(cveId) as string,
+        respond: Response.json({
+          cveMetadata: { cveId, state: 'REJECTED' },
+          containers: {
+            cna: {
+              rejectedReasons: [
+                { lang: 'en', value: '**DUPLICATE** Use CVE-2026-00001.' },
+                { lang: 'en-US', value: '- See vendor notice\n> Not a vulnerability' },
+              ],
+            },
+          },
+        }),
+      },
+    ]);
+    http.install();
+    try {
+      const result = await runToolContract(getSsvcTool, { cveIds: [cveId] });
+      expect(result.structuredContent).toMatchObject({
+        results: [
+          {
+            cveId,
+            cveState: 'REJECTED',
+            rejectedReason:
+              '**DUPLICATE** Use CVE-2026-00001.\n\n- See vendor notice\n> Not a vulnerability',
+          },
+        ],
+      });
+      const html = markdownHtml(contentText(result));
+      expect(html).toContain('**DUPLICATE** Use CVE-2026-00001.');
+      expect(html).toContain('- See vendor notice');
+      expect(html).toContain('&gt; Not a vulnerability');
+      expect(html).not.toContain('<ul>');
+      expect(html).not.toContain('<blockquote>');
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('handles all remaining batch-notice combinations with rejected CVEs cleanly', async () => {
+    await loadCatalog();
+    const http = createFetchMock([
+      {
+        match: cveToVulnrichmentUrl('CVE-2026-7891') as string,
+        respond: () => Response.json(REJECTED_CVE_2026_7891_RECORD),
+      },
+      {
+        match: cveToVulnrichmentUrl('CVE-2024-3514') as string,
+        respond: () => Response.json(REJECTED_CVE_2024_3514_RECORD),
+      },
+      {
+        match: cveToVulnrichmentUrl('CVE-2026-999999') as string,
+        respond: () => new Response('404: Not Found', { status: 404 }),
+      },
+      {
+        match: cveToVulnrichmentUrl('CVE-2026-33333') as string,
+        respond: () =>
+          Response.json({
+            ...NO_CISA_CONTAINER_RECORD,
+            cveMetadata: { cveId: 'CVE-2026-33333', state: 'PUBLISHED' },
+          }),
+      },
+      {
+        match: cveToVulnrichmentUrl('CVE-2026-81009') as string,
+        respond: () => new Response('', { status: 403 }),
+      },
+      {
+        match: cveToVulnrichmentUrl('CVE-2026-00001') as string,
+        respond: () => Response.json(buildSsvcRecord({ cveState: 'PUBLISHED' })),
+      },
+      {
+        match: cveToVulnrichmentUrl('CVE-2026-00005') as string,
+        respond: () =>
+          Response.json(
+            buildSsvcRecord({ cveState: 'PUBLISHED', ssvcTimestamp: '2025-12-01T00:00:00Z' }),
+          ),
+      },
+    ]);
+    http.install();
+    try {
+      /* Combo 2a (singular): 1 rejected + 1 not_found — counts rejected separately. */
+      const mixSingular = await runToolContract(getSsvcTool, {
+        cveIds: ['CVE-2026-7891', 'CVE-2026-999999'],
+      });
+      expect(mixSingular.structuredContent).toMatchObject({
+        foundCount: 0,
+        notFoundCount: 2,
+        failedCount: 0,
+        notice: expect.stringContaining('1 is REJECTED and 1 has no published SSVC enrichment'),
+      });
+      expect(mixSingular.structuredContent).not.toHaveProperty('results.1.cveState');
+      expect(contentText(mixSingular)).toContain(
+        '1 is REJECTED and 1 has no published SSVC enrichment',
+      );
+
+      /* Combo 2b (plural): 2 rejected + 1 published unenriched + 1 not_found. */
+      const mixPlural = await runToolContract(getSsvcTool, {
+        cveIds: ['CVE-2026-7891', 'CVE-2024-3514', 'CVE-2026-33333', 'CVE-2026-999999'],
+      });
+      expect(mixPlural.structuredContent).toMatchObject({
+        foundCount: 0,
+        notFoundCount: 4,
+        failedCount: 0,
+        results: [
+          { cveState: 'REJECTED' },
+          { cveState: 'REJECTED' },
+          {
+            cveState: 'PUBLISHED',
+            outcome: 'no_cisa_container',
+            guidance: expect.stringContaining('no CISA-authored enrichment container'),
+          },
+          { outcome: 'not_found' },
+        ],
+        notice: expect.stringContaining('2 are REJECTED and 2 have no published SSVC enrichment'),
+      });
+
+      /* Combo 3: rejected + fetch_failed — failed-lookup notice only, no incomplete-coverage claim. */
+      const mixFailed = await runToolContract(getSsvcTool, {
+        cveIds: ['CVE-2026-7891', 'CVE-2026-81009'],
+      });
+      expect(mixFailed.structuredContent).toMatchObject({
+        foundCount: 0,
+        notFoundCount: 1,
+        failedCount: 1,
+        notice: expect.stringContaining('1 lookup(s) failed'),
+      });
+      expect(mixFailed.structuredContent).toMatchObject({
+        notice: expect.not.stringContaining('Coverage is incomplete'),
+      });
+      expect(mixFailed.structuredContent).not.toHaveProperty('results.1.cveState');
+
+      /* Combo 4: rejected + published ssvc — no zero-found notice. */
+      const mixFound = await runToolContract(getSsvcTool, {
+        cveIds: ['CVE-2026-7891', 'CVE-2026-00001'],
+      });
+      expect(mixFound.structuredContent).toMatchObject({
+        foundCount: 1,
+        notFoundCount: 1,
+        failedCount: 0,
+      });
+      expect(mixFound.structuredContent).not.toHaveProperty('notice');
+
+      /* Combo 4 + lagging KEV timestamp: lagging notice still fires without zero-found notice. */
+      const mixLagging = await runToolContract(getSsvcTool, {
+        cveIds: ['CVE-2026-7891', 'CVE-2026-00005'],
+      });
+      expect(mixLagging.structuredContent).toMatchObject({
+        foundCount: 1,
+        notFoundCount: 1,
+        failedCount: 0,
+        notice: expect.stringContaining('may not reflect current exploitation status'),
+      });
+      expect(mixLagging.structuredContent).toMatchObject({
+        notice: expect.not.stringContaining('Coverage is incomplete'),
+      });
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('oversized batch of all-rejected CVEs emits only the unprocessedIds follow-up notice', async () => {
+    await loadCatalog();
+    const ids = Array.from({ length: 51 }, (_, i) => `CVE-2026-${71000 + i}`);
+    const http = createFetchMock(
+      ids.slice(0, 50).map((id) => ({
+        match: cveToVulnrichmentUrl(id) as string,
+        respond: () =>
+          Response.json({
+            ...REJECTED_CVE_2026_7891_RECORD,
+            cveMetadata: { ...REJECTED_CVE_2026_7891_RECORD.cveMetadata, cveId: id },
+          }),
+      })),
+    );
+    http.install();
+    try {
+      const result = await runToolContract(getSsvcTool, { cveIds: ids });
+      expect(result.structuredContent).toMatchObject({
+        foundCount: 0,
+        notFoundCount: 50,
+        failedCount: 0,
+        unprocessedIds: ['CVE-2026-71050'],
+        notice: expect.stringContaining('Send unprocessedIds in a follow-up call.'),
+      });
+      expect(result.structuredContent).toMatchObject({
+        notice: expect.not.stringContaining('Coverage is incomplete'),
+      });
     } finally {
       http.restore();
     }

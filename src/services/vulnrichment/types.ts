@@ -38,12 +38,16 @@ export interface SsvcCwe {
 export interface SsvcRecord {
   automatable?: string;
   cveId: string;
+  /** Verbatim `cveMetadata.state` from the fetched CVE record (e.g. `PUBLISHED` or `REJECTED`). */
+  cveState?: string;
   cvss?: SsvcCvss;
   cwes: SsvcCwe[];
   exploitation?: string;
   /** Present on every non-`ssvc` outcome — what the agent should do instead. */
   guidance?: string;
   outcome: SsvcOutcome;
+  /** Plain-text rejection reason(s) from `containers.cna.rejectedReasons` when `cveState` is `REJECTED`. */
+  rejectedReason?: string;
   sourceUrl: string;
   ssvcRole?: string;
   ssvcTimestamp?: string;

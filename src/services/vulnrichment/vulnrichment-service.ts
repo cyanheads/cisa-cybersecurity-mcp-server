@@ -23,10 +23,16 @@ import type { SsvcCvss, SsvcCwe, SsvcRecord, VulnrichmentState } from './types.j
 /** Concurrent per-CVE fetches. The source publishes no rate limit; this is self-imposed. */
 const CONCURRENCY = 6;
 
+/** Cache key prefix bumped on schema changes so pre-change entries refetch once. */
+const CACHE_KEY_PREFIX = 'ssvc/v2/';
+
+/** Match English BCP 47 language tags (`en`, `en-US`, `en_GB`, etc.) without false prefixes like `eng`. */
+const ENGLISH_LANG = /^en(?:$|[-_])/i;
+
 /** Ceiling on one CVE record. They run 3–15 KB; this is three orders above that. */
 const RECORD_MAX_BYTES = 16 * 1024 * 1024;
 
-/** Guidance strings, one per non-`ssvc` outcome. */
+/** Guidance strings, one per non-`ssvc` outcome or rejected state. */
 const GUIDANCE = {
   not_found:
     'CISA has published no enrichment record for this CVE. Call cisa_check_cve_status to see whether it is in KEV, which carries its own remediation deadline independent of SSVC.',
@@ -34,6 +40,10 @@ const GUIDANCE = {
     'The CVE record exists but carries no CISA-authored enrichment container, so no SSVC decision points are available. Call cisa_check_cve_status for KEV status.',
   no_ssvc_metric:
     'CISA has enriched this CVE with CVSS or CWE data but has not published SSVC decision points for it. The CVSS and CWE values returned are what is available.',
+  rejected:
+    'This CVE record is REJECTED and carries no SSVC decision points. See rejectedReason for retraction details or any replacement CVE ID.',
+  rejected_no_reason:
+    'This CVE record is REJECTED and carries no SSVC decision points. No rejection reason was published in the CVE record.',
   fetch_failed:
     'The CISA enrichment source could not be reached for this CVE. Retry in a few minutes, or call cisa_check_cve_status which serves from a cached catalog and needs no network.',
 } as const;
@@ -155,9 +165,41 @@ function readCwes(problemTypes: unknown[]): SsvcCwe[] {
   return cwes;
 }
 
+/**
+ * Read plain-text rejection reasons from `containers.cna.rejectedReasons`,
+ * preferring English `lang` entries and ignoring `supportingMedia`.
+ */
+function readRejectedReason(containers: Record<string, unknown> | undefined): string | undefined {
+  const cna = containers && isRecord(containers.cna) ? containers.cna : undefined;
+  const reasons = cna && Array.isArray(cna.rejectedReasons) ? cna.rejectedReasons : [];
+  const english: string[] = [];
+  const all: string[] = [];
+
+  for (const entry of reasons) {
+    if (!isRecord(entry)) continue;
+    const value = str(entry.value);
+    if (!value) continue;
+    all.push(value);
+    const lang = str(entry.lang);
+    if (lang && ENGLISH_LANG.test(lang)) english.push(value);
+  }
+
+  const chosen = english.length > 0 ? english : all;
+  const distinct = [...new Set(chosen)];
+  return distinct.length > 0 ? distinct.join('\n\n') : undefined;
+}
+
 /** Normalize one CVE 5.x record into the domain shape. */
 export function normalizeVulnrichment(cveId: string, sourceUrl: string, raw: unknown): SsvcRecord {
+  const cveMetadata = isRecord(raw) && isRecord(raw.cveMetadata) ? raw.cveMetadata : undefined;
+  const cveState = str(cveMetadata?.state);
   const containers = isRecord(raw) && isRecord(raw.containers) ? raw.containers : undefined;
+  const rejectedReason = cveState === 'REJECTED' ? readRejectedReason(containers) : undefined;
+  const metadata = {
+    ...(cveState ? { cveState } : {}),
+    ...(rejectedReason ? { rejectedReason } : {}),
+  };
+  const rejectedGuidance = rejectedReason ? GUIDANCE.rejected : GUIDANCE.rejected_no_reason;
   const adp = containers && Array.isArray(containers.adp) ? containers.adp : [];
 
   const cisa = adp.find(
@@ -170,8 +212,9 @@ export function normalizeVulnrichment(cveId: string, sourceUrl: string, raw: unk
   if (!isRecord(cisa)) {
     return {
       cveId,
+      ...metadata,
       outcome: 'no_cisa_container',
-      guidance: GUIDANCE.no_cisa_container,
+      guidance: cveState === 'REJECTED' ? rejectedGuidance : GUIDANCE.no_cisa_container,
       cwes: [],
       sourceUrl,
     };
@@ -186,8 +229,9 @@ export function normalizeVulnrichment(cveId: string, sourceUrl: string, raw: unk
   if (!ssvc?.automatable || !ssvc.technicalImpact) {
     return {
       cveId,
+      ...metadata,
       outcome: 'no_ssvc_metric',
-      guidance: GUIDANCE.no_ssvc_metric,
+      guidance: cveState === 'REJECTED' ? rejectedGuidance : GUIDANCE.no_ssvc_metric,
       cwes,
       ...(cvss ? { cvss } : {}),
       sourceUrl,
@@ -196,6 +240,7 @@ export function normalizeVulnrichment(cveId: string, sourceUrl: string, raw: unk
 
   return {
     cveId,
+    ...metadata,
     outcome: 'ssvc',
     ...(ssvc.exploitation ? { exploitation: ssvc.exploitation } : {}),
     automatable: ssvc.automatable,
@@ -252,7 +297,7 @@ export class VulnrichmentService {
       };
     }
 
-    const cacheKey = `ssvc/${cveId}`;
+    const cacheKey = `${CACHE_KEY_PREFIX}${cveId}`;
     const cached = await ctx.state.get<SsvcRecord>(cacheKey).catch(() => null);
     ctx.signal.throwIfAborted();
     if (cached) {
